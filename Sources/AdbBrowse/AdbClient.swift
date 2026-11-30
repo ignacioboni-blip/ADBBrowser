@@ -32,7 +32,8 @@ final class AdbClient: Sendable {
     // MARK: adb binary discovery
 
     static func resolveAdbPath() -> String? {
-        if let custom = UserDefaults.standard.string(forKey: "adbPath"),
+        if let custom = UserDefaults.standard.string(forKey: "adbPath")?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
            FileManager.default.isExecutableFile(atPath: custom) {
             return custom
         }
