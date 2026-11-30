@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// A file icon that arcs across the window when a transfer starts —
+/// A frosted transfer badge that arcs across the window when a transfer starts —
 /// from the browser toward the sidebar phone on pulls, the reverse on pushes.
 struct FlightOverlay: View {
     let flights: [Flight]
@@ -31,22 +31,25 @@ private struct FlightIcon: View {
 
     var body: some View {
         // Device card sits at the top of the sidebar; browser center to its right.
-        let phone = CGPoint(x: 110, y: 95)
+        let phone = CGPoint(x: 118, y: 98)
         let browser = CGPoint(x: canvasSize.width * 0.58, y: canvasSize.height * 0.45)
         let from = flight.isUpload ? phone : browser
         let to = flight.isUpload ? browser : phone
-        let control = CGPoint(x: (from.x + to.x) / 2, y: min(from.y, to.y) - 110)
+        let control = CGPoint(x: (from.x + to.x) / 2, y: min(from.y, to.y) - 105)
 
-        Image(systemName: flight.isUpload ? "arrow.up.doc.fill" : "doc.fill")
-            .font(.system(size: 26))
+        Image(systemName: flight.isUpload ? "arrow.up.doc.fill" : "arrow.down.doc.fill")
+            .font(.system(size: 16, weight: .semibold))
             .foregroundStyle(accent)
-            .shadow(color: accent.opacity(0.5), radius: 6)
-            .scaleEffect(faded ? 0.35 : 1)
+            .frame(width: 38, height: 38)
+            .background(.regularMaterial, in: Circle())
+            .overlay(Circle().strokeBorder(accent.opacity(0.45), lineWidth: 1.25))
+            .shadow(color: accent.opacity(0.35), radius: 10, y: 4)
+            .scaleEffect(faded ? 0.4 : 1)
             .opacity(faded ? 0 : 1)
             .modifier(BezierFlightEffect(t: t, from: from, control: control, to: to))
             .onAppear {
-                withAnimation(.easeInOut(duration: 0.85)) { t = 1 }
-                withAnimation(.easeIn(duration: 0.85)) { faded = true }
+                withAnimation(.easeInOut(duration: 0.82)) { t = 1 }
+                withAnimation(.easeIn(duration: 0.82)) { faded = true }
             }
     }
 }

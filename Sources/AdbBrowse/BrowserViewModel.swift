@@ -225,6 +225,10 @@ final class BrowserViewModel: ObservableObject {
 
     private var backStack: [String] = []
     private var forwardStack: [String] = []
+    private var startupTask: Task<Void, Never>?
+    private var deviceInitTask: Task<Void, Never>?
+    private var usageTask: Task<Void, Never>?
+    private var wirelessCheckTask: Task<Void, Never>?
     private var pollTask: Task<Void, Never>?
     private var trackTask: Task<Void, Never>?
     private var deviceRefreshDebounce: Task<Void, Never>?
@@ -233,6 +237,8 @@ final class BrowserViewModel: ObservableObject {
     private var packageMetadataTask: Task<Void, Never>?
     private var wallpaperThemeSignature: String?
     private var wallpaperThemeHex: String?
+    private var knownDeviceSerials: Set<String> = []
+    private var busyCount = 0
 
     var client: AdbClient?
 
@@ -300,7 +306,9 @@ final class BrowserViewModel: ObservableObject {
 
     var filteredPackages: [AndroidPackage] {
         packages.filter { package in
-            packageFilter.isEmpty || package.name.localizedCaseInsensitiveContains(packageFilter)
+            packageFilter.isEmpty
+                || package.name.localizedCaseInsensitiveContains(packageFilter)
+                || (package.label?.localizedCaseInsensitiveContains(packageFilter) ?? false)
         }
     }
 
@@ -319,8 +327,13 @@ final class BrowserViewModel: ObservableObject {
     }
 
     deinit {
+        startupTask?.cancel()
+        deviceInitTask?.cancel()
+        usageTask?.cancel()
+        wirelessCheckTask?.cancel()
         pollTask?.cancel()
         trackTask?.cancel()
+        deviceRefreshDebounce?.cancel()
         reconnectTask?.cancel()
         loadTask?.cancel()
         logcatTask?.cancel()
@@ -330,7 +343,20 @@ final class BrowserViewModel: ObservableObject {
     // MARK: - Setup
 
     func start() {
+        startupTask?.cancel()
+        trackTask?.cancel()
+        reconnectTask?.cancel()
+        pollTask?.cancel()
+        deviceInitTask?.cancel()
+        wirelessCheckTask?.cancel()
+        wirelessCheckTask = nil
+
+        if let oldClient = self.client {
+            Task { await oldClient.shutdown() }
+        }
+
         guard let path = AdbClient.resolveAdbPath() else {
+            client = nil
             adbAvailable = false
             return
         }
@@ -347,21 +373,43 @@ final class BrowserViewModel: ObservableObject {
             currentPath = normalize(start)
             pathFieldText = currentPath
         }
+
+        Self.pruneStaleTempFiles()
+
         // Start the server first, then fire concurrent calls — otherwise they
         // race to bind port 5037 on a cold start and all fail.
-        Task {
+        startupTask = Task { [weak self] in
             await client.startServer()
+            guard let self, !Task.isCancelled else { return }
             // If a server was already running (Android Studio, a terminal) it
-            // is on the broken openscreen mDNS backend: pairing faults and
-            // wireless devices are never rediscovered after a port change,
-            // which forced users back into the pairing wizard. Restart it
-            // once with the Bonjour backend before anything wireless runs.
-            await ensureWirelessReady()
-            startDeviceTracking(client: client)
-            startReconnectLoop(client: client)
-            refreshDevices()
-            if await reconnectWirelessDevices(client: client) {
-                refreshDevices(quiet: true)
+            // may be on the broken openscreen mDNS backend: pairing faults and
+            // wireless devices are never rediscovered after a port change.
+            await self.ensureWirelessReady()
+            guard !Task.isCancelled else { return }
+            self.startDeviceTracking(client: client)
+            self.startReconnectLoop(client: client)
+            self.refreshDevices()
+            if await self.reconnectWirelessDevices(client: client, forceAll: true) {
+                self.refreshDevices(quiet: true)
+            }
+        }
+    }
+
+    private static func pruneStaleTempFiles() {
+        Task.detached(priority: .background) {
+            let root = FileManager.default.temporaryDirectory
+                .appendingPathComponent("AdbBrowse", isDirectory: true)
+            guard let items = try? FileManager.default.contentsOfDirectory(
+                at: root,
+                includingPropertiesForKeys: [.contentModificationDateKey],
+                options: [.skipsHiddenFiles]
+            ) else { return }
+            let cutoff = Date().addingTimeInterval(-24 * 3600)
+            for url in items {
+                let values = try? url.resourceValues(forKeys: [.contentModificationDateKey])
+                if let modified = values?.contentModificationDate, modified < cutoff {
+                    try? FileManager.default.removeItem(at: url)
+                }
             }
         }
     }
@@ -369,13 +417,26 @@ final class BrowserViewModel: ObservableObject {
     func refreshDevices(quiet: Bool = false) {
         guard let client else { return }
         Task {
-            let apply = { (found: [DeviceInfo]) in
+            let apply = { (raw: [DeviceInfo]) in
+                let found = DeviceInfo.deduplicated(raw)
+                // Tear down persistent shells for serials that vanished or went offline.
+                let liveSerials = Set(raw.filter { $0.isUsable }.map(\.serial))
+                let gone = self.knownDeviceSerials.subtracting(liveSerials)
+                self.knownDeviceSerials = liveSerials
+                if !gone.isEmpty {
+                    Task {
+                        for serial in gone {
+                            await client.invalidateShells(for: serial)
+                        }
+                    }
+                }
+
                 self.devices = found
                 // Remember usable ip:port endpoints so the reconnect loop can
                 // revive them after a drop. Only usable ones: a lingering
                 // offline entry carries a dead port that would evict the
                 // freshly-working endpoint for the same host.
-                for d in found where d.serial.contains(":") && d.isUsable {
+                for d in raw where d.isTcpSerial && d.isUsable {
                     self.rememberWireless(d.serial)
                 }
                 if let current = self.selectedSerial, !found.contains(where: { $0.serial == current && $0.isUsable }) {
@@ -386,10 +447,10 @@ final class BrowserViewModel: ObservableObject {
                 }
             }
             if quiet {
-                if let found = try? await client.listDevices() { apply(found) }
+                if let raw = try? await client.listRawDevices() { apply(raw) }
             } else {
                 await withStatus("Looking for devices…") {
-                    apply(try await client.listDevices())
+                    apply(try await client.listRawDevices())
                 }
             }
         }
@@ -400,17 +461,19 @@ final class BrowserViewModel: ObservableObject {
     @Published private(set) var knownWirelessEndpoints: [String] =
         UserDefaults.standard.stringArray(forKey: "wirelessEndpoints") ?? []
     private var reconnectTask: Task<Void, Never>?
+    private var reconnectBackoff: [String: (failures: Int, nextTry: Date)] = [:]
 
     private func rememberWireless(_ endpoint: String) {
-        guard endpoint.contains(":") else { return }
+        guard let parsed = EndpointAddress.parse(endpoint) else { return }
+        let normalized = parsed.normalized
+        reconnectBackoff[normalized] = nil
         // One endpoint per host: Android rotates the wireless-debugging port
         // on every reboot/toggle, so keeping old ports for the same phone just
         // makes every reconnect pass slower (each dead port costs a timeout).
-        let host = endpoint.split(separator: ":").first.map(String.init) ?? endpoint
         var updated = knownWirelessEndpoints.filter {
-            $0.split(separator: ":").first.map(String.init) != host
+            EndpointAddress.hostOnly(from: $0) != parsed.host
         }
-        updated.append(endpoint)
+        updated.append(normalized)
         if updated.count > 8 { updated.removeFirst(updated.count - 8) }
         guard updated != knownWirelessEndpoints else { return }
         knownWirelessEndpoints = updated
@@ -419,19 +482,37 @@ final class BrowserViewModel: ObservableObject {
 
     func forgetWireless(_ endpoint: String) {
         knownWirelessEndpoints.removeAll { $0 == endpoint }
+        reconnectBackoff[endpoint] = nil
         UserDefaults.standard.set(knownWirelessEndpoints, forKey: "wirelessEndpoints")
-        Task { await client?.disconnect(endpoint: endpoint) }
+        Task {
+            await client?.disconnect(endpoint: endpoint)
+            refreshDevices(quiet: true)
+            if isDiagnosticsVisible { refreshDiagnostics() }
+        }
+    }
+
+    func reconnectWirelessNow() {
+        guard let client else { return }
+        reconnectBackoff.removeAll()
+        Task {
+            await withStatus("Reconnecting Wi-Fi devices…") {
+                await self.ensureWirelessReady()
+                _ = await self.reconnectWirelessDevices(client: client, forceAll: true)
+                self.refreshDevices(quiet: true)
+                if self.isDiagnosticsVisible { self.refreshDiagnostics() }
+            }
+        }
     }
 
     /// Quietly revive dropped wireless connections: every few seconds, try to
-    /// reconnect any remembered endpoint that isn't currently online.
+    /// reconnect any remembered or mDNS-advertised endpoint that isn't online.
     private func startReconnectLoop(client: AdbClient) {
         reconnectTask?.cancel()
         reconnectTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(6))
-                guard let self else { return }
-                if await self.reconnectWirelessDevices(client: client) {
+                guard let self, !Task.isCancelled else { return }
+                if await self.reconnectWirelessDevices(client: client, forceAll: false) {
                     self.refreshDevices(quiet: true)
                 }
             }
@@ -439,44 +520,93 @@ final class BrowserViewModel: ObservableObject {
     }
 
     /// Try to reconnect paired Wi-Fi devices immediately or from the polling
-    /// loop. mDNS connect services cover the common case where Android changes
-    /// the wireless debugging port after the app was quit.
+    /// loop. Inspects raw (un-deduplicated) `adb devices` so active USB or mDNS
+    /// connections are never disturbed, prefers live mDNS ports over stale
+    /// remembered ports for the same host, and backs off failing endpoints.
     @discardableResult
-    private func reconnectWirelessDevices(client: AdbClient) async -> Bool {
-        // Work off fresh data so we never disturb a healthy connection. Leave
-        // alone anything that isn't outright offline — a device in
-        // "connecting"/"authorizing" is mid-TLS-handshake, and disconnecting
-        // it every pass would keep killing a connection about to succeed.
-        let current = (try? await client.listDevices()) ?? []
-        let settled = Set(current.filter { $0.state != "offline" }.map(\.serial))
+    private func reconnectWirelessDevices(client: AdbClient, forceAll: Bool) async -> Bool {
+        let raw = (try? await client.listRawDevices()) ?? []
+        let settledSerials = Set(raw.filter { $0.state != "offline" }.map(\.serial))
+        let offlineSerials = Set(raw.filter { $0.state == "offline" }.map(\.serial))
+        let settledHosts = Set(raw.filter { $0.state != "offline" }.compactMap(\.tcpHost))
+        let settledMdnsNames = Set(raw.filter { $0.state != "offline" }.compactMap(\.mdnsServiceName))
 
-        var targets = Set(knownWirelessEndpoints)
-        for svc in await client.mdnsServices() where svc.isConnect {
+        let mdns = await client.mdnsServices().filter(\.isConnect)
+        var liveMdnsByHost: [String: MdnsService] = [:]
+        for svc in mdns {
+            liveMdnsByHost[svc.host] = svc
+        }
+
+        var targets: Set<String> = []
+        // 1. Known remembered wireless endpoints: if mDNS advertises a fresh
+        //    connect port for the same host, use that instead of the stale port.
+        for known in knownWirelessEndpoints {
+            let host = EndpointAddress.hostOnly(from: known)
+            if settledHosts.contains(host) { continue }
+            if let live = liveMdnsByHost[host] {
+                if !settledMdnsNames.contains(live.name) {
+                    targets.insert(live.endpoint)
+                }
+            } else {
+                targets.insert(known)
+            }
+        }
+
+        // 2. Any other mDNS-advertised connect service not already connected
+        //    (neither via ip:port nor via adb's Bonjour mDNS serial).
+        for svc in mdns {
+            if settledSerials.contains(svc.endpoint)
+                || settledHosts.contains(svc.host)
+                || settledMdnsNames.contains(svc.name) {
+                continue
+            }
             targets.insert(svc.endpoint)
         }
 
-        let missing = targets.subtracting(settled)
-        guard !missing.isEmpty else { return false }
+        let now = Date()
+        let due = targets.filter { ep in
+            guard !settledSerials.contains(ep) else { return false }
+            if forceAll { return true }
+            if let entry = reconnectBackoff[ep], entry.nextTry > now {
+                return false
+            }
+            return true
+        }
+        guard !due.isEmpty else { return false }
 
-        // Attempt every endpoint concurrently: with several stale ports a
-        // serial pass took up to 6 s × N and stalled startup reconnects.
-        let revived = await withTaskGroup(of: String?.self) { group in
-            for ep in missing {
+        // Attempt due endpoints concurrently so one unreachable phone never
+        // stalls startup or other devices.
+        let results = await withTaskGroup(of: (String, Bool).self) { group in
+            for ep in due {
+                let needsDisconnect = offlineSerials.contains(ep)
                 group.addTask {
-                    await client.disconnect(endpoint: ep)   // clear stale/offline state
-                    return (try? await client.connect(endpoint: ep, timeout: 6)) != nil ? ep : nil
+                    if needsDisconnect {
+                        await client.disconnect(endpoint: ep)
+                    }
+                    let ok = (try? await client.connect(endpoint: ep, timeout: 6)) != nil
+                    return (ep, ok)
                 }
             }
-            var connected: [String] = []
-            for await ep in group where ep != nil {
-                connected.append(ep!)
+            var out: [(String, Bool)] = []
+            for await item in group { out.append(item) }
+            return out
+        }
+
+        var revivedAny = false
+        for (ep, ok) in results {
+            if ok {
+                reconnectBackoff[ep] = nil
+                rememberWireless(ep)
+                revivedAny = true
+            } else {
+                let prev = reconnectBackoff[ep]?.failures ?? 0
+                let failures = prev + 1
+                let delays: [TimeInterval] = [15, 30, 60, 120]
+                let delay = delays[min(failures - 1, delays.count - 1)]
+                reconnectBackoff[ep] = (failures, Date().addingTimeInterval(delay))
             }
-            return connected
         }
-        for ep in revived {
-            rememberWireless(ep)
-        }
-        return !revived.isEmpty
+        return revivedAny
     }
 
     /// adb track-devices: refresh the device list the moment something
@@ -503,39 +633,95 @@ final class BrowserViewModel: ObservableObject {
 
     func wifiPair(endpoint: String, code: String) async throws {
         guard let client else { throw AdbError(message: "adb is not available") }
+        let normalized = EndpointAddress.parse(endpoint)?.normalized ?? endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanCode = code.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
-            try await client.pair(endpoint: endpoint, code: code)
+            try await client.pair(endpoint: normalized, code: cleanCode)
         } catch let e as AdbError {
             // A pre-existing adb server may be using the broken openscreen mDNS
             // backend. Restart it with Bonjour and retry — the fault happens
             // before the phone is reached, so the pairing code is still valid.
-            if e.message.contains("protocol fault") {
+            if e.message.localizedCaseInsensitiveContains("protocol fault") {
                 await client.restartServer()
+                try? await Task.sleep(for: .milliseconds(500))
                 do {
-                    try await client.pair(endpoint: endpoint, code: code)
+                    try await client.pair(endpoint: normalized, code: cleanCode)
                     return
                 } catch let retry as AdbError {
-                    throw AdbError(message: NetworkInfo.pairingErrorMessage(endpoint: endpoint, underlying: retry.message))
+                    throw AdbError(message: NetworkInfo.pairingErrorMessage(endpoint: normalized, underlying: retry.message))
                 }
             }
-            throw AdbError(message: NetworkInfo.pairingErrorMessage(endpoint: endpoint, underlying: e.message))
+            throw AdbError(message: NetworkInfo.pairingErrorMessage(endpoint: normalized, underlying: e.message))
         }
     }
 
-    /// Connect to a paired device and select it. Returns its serial (host:port).
+    /// Connect to a paired device, wait briefly for the TLS handshake to settle,
+    /// and select it. Returns its active serial.
     @discardableResult
     func wifiConnect(endpoint: String) async throws -> String {
         guard let client else { throw AdbError(message: "adb is not available") }
-        try await client.connect(endpoint: endpoint)
-        rememberWireless(endpoint)
-        let found = (try? await client.listDevices()) ?? []
-        devices = found
-        if found.contains(where: { $0.serial == endpoint && $0.isUsable }) {
-            selectedSerial = endpoint
-        } else if let match = found.first(where: { $0.serial.hasPrefix(endpoint.split(separator: ":").first.map(String.init) ?? endpoint) && $0.isUsable }) {
-            selectedSerial = match.serial
+        let normalized = EndpointAddress.parse(endpoint)?.normalized ?? endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        let host = EndpointAddress.hostOnly(from: normalized)
+
+        // If adb has a stale offline entry for this exact endpoint, clear it first.
+        if let existingRaw = try? await client.listRawDevices(),
+           existingRaw.contains(where: { $0.serial == normalized && $0.state == "offline" }) {
+            await client.disconnect(endpoint: normalized)
         }
-        return endpoint
+
+        let alreadyConnected: Bool
+        do {
+            alreadyConnected = try await client.connect(endpoint: normalized)
+        } catch let e as AdbError {
+            throw AdbError(message: NetworkInfo.connectionErrorMessage(endpoint: normalized, underlying: e.message, action: "connect"))
+        }
+
+        // If adb said "already connected" but the transport is offline, reset and retry once.
+        if alreadyConnected,
+           let rawCheck = try? await client.listRawDevices(),
+           rawCheck.contains(where: { $0.serial == normalized && $0.state == "offline" }) {
+            await client.disconnect(endpoint: normalized)
+            do {
+                try await client.connect(endpoint: normalized)
+            } catch let e as AdbError {
+                throw AdbError(message: NetworkInfo.connectionErrorMessage(endpoint: normalized, underlying: e.message, action: "connect"))
+            }
+        }
+
+        // Give the TLS handshake up to ~3 s to transition from connecting/offline to usable.
+        var latestRaw: [DeviceInfo] = []
+        for attempt in 0..<10 {
+            latestRaw = (try? await client.listRawDevices()) ?? []
+            if let exact = latestRaw.first(where: { $0.serial == normalized }) {
+                if exact.isUsable { break }
+                if exact.state == "unauthorized" {
+                    throw AdbError(message: "Device at \(normalized) is unauthorized. Pair it first or accept the debugging prompt on your phone.")
+                }
+            } else if latestRaw.contains(where: { $0.tcpHost == host && $0.isUsable }) {
+                break
+            }
+            if attempt < 9 {
+                try? await Task.sleep(for: .milliseconds(300))
+            }
+        }
+
+        let found = DeviceInfo.deduplicated(latestRaw)
+        devices = found
+        rememberWireless(normalized)
+
+        if found.contains(where: { $0.serial == normalized && $0.isUsable }) {
+            selectedSerial = normalized
+            return normalized
+        }
+        if let match = found.first(where: { $0.tcpHost == host && $0.isUsable }) {
+            selectedSerial = match.serial
+            return match.serial
+        }
+        if let anyUsable = found.first(where: { $0.isUsable && $0.isWireless }) {
+            selectedSerial = anyUsable.serial
+            return anyUsable.serial
+        }
+        return normalized
     }
 
     func mdnsScan() async -> [MdnsService] {
@@ -543,17 +729,25 @@ final class BrowserViewModel: ObservableObject {
         return await client.mdnsServices()
     }
 
-    /// One-time server check: if the running server is on the openscreen mDNS
-    /// backend (broken for pairing and discovery on macOS), restart it with
-    /// the Bonjour backend. A server we started ourselves already has the
-    /// right environment, so this usually does nothing.
-    private var wirelessServerReady = false
+    /// Check if the adb server is on the broken openscreen mDNS backend (or has
+    /// mDNS unavailable) and restart it with Bonjour if needed. Coalesces
+    /// concurrent callers so startup + wizard never trigger overlapping restarts.
     func ensureWirelessReady() async {
-        guard !wirelessServerReady, let client else { return }
-        wirelessServerReady = true
-        if await client.serverUsesOpenscreen() {
-            await client.restartServer()
+        guard let client else { return }
+        if let existing = wirelessCheckTask {
+            await existing.value
+            return
         }
+        let task = Task { [weak self] in
+            if await client.serverNeedsMdnsRestart() {
+                await client.restartServer()
+                // Give Bonjour a moment to populate local mDNS services.
+                try? await Task.sleep(for: .milliseconds(800))
+            }
+            self?.wirelessCheckTask = nil
+        }
+        wirelessCheckTask = task
+        await task.value
     }
 
     func makeQrPairing() -> QrPairing {
@@ -563,8 +757,9 @@ final class BrowserViewModel: ObservableObject {
     }
 
     /// After the phone scans the QR it advertises a pairing service named after
-    /// our QR. Watch mDNS for it, then pair with the embedded password.
-    func qrPairAndWait(_ qr: QrPairing) async throws {
+    /// our QR. Watch mDNS for it, then pair with the embedded password and
+    /// return the paired endpoint (`ip:port`).
+    func qrPairAndWait(_ qr: QrPairing) async throws -> String {
         guard let client else { throw AdbError(message: "adb is not available") }
         await ensureWirelessReady()
         let deadline = Date().addingTimeInterval(120)
@@ -572,20 +767,30 @@ final class BrowserViewModel: ObservableObject {
             try Task.checkCancellation()
             let services = await client.mdnsServices()
             if let pairing = services.first(where: { $0.isPairing && $0.name.contains(qr.serviceName) }) {
-                do {
-                    try await client.pair(endpoint: pairing.endpoint, code: qr.password)
-                } catch let e as AdbError {
-                    throw AdbError(message: NetworkInfo.pairingErrorMessage(endpoint: pairing.endpoint, underlying: e.message))
-                }
-                return
+                try await wifiPair(endpoint: pairing.endpoint, code: qr.password)
+                return pairing.endpoint
             }
-            try? await Task.sleep(for: .seconds(1))
+            try await Task.sleep(for: .seconds(1))
         }
         throw AdbError(message: "Timed out waiting for your phone to scan the code.")
     }
 
     private func onDeviceSelected() {
         pollTask?.cancel()
+        deviceInitTask?.cancel()
+        usageTask?.cancel()
+        packageMetadataTask?.cancel()
+        if isLogcatRunning { stopLogcat() }
+
+        packages = []
+        usageTree = nil
+        usageCache.removeAll()
+        isMeasuring = false
+        wallpaperThemeSignature = nil
+        wallpaperThemeHex = nil
+        clipboardPaths = []
+        clipboardIsCut = false
+
         guard let client, let serial = selectedSerial else {
             deviceStatus = .empty
             withAnimation(.easeInOut(duration: 0.6)) { theme = nil }
@@ -596,13 +801,17 @@ final class BrowserViewModel: ObservableObject {
         forwardStack = []
         listingCache.removeAll()
         startPolling(client: client, serial: serial)
-        Task {
+        deviceInitTask = Task { [weak self] in
+            guard let self else { return }
             // Root detection and the first listing race in parallel — /sdcard
             // lists fine without root, so the UI fills immediately.
             async let detected = client.detectRootMode(serial: serial)
             await self.reloadCurrentPathNow()
-            self.rootMode = await detected
+            let mode = await detected
+            guard !Task.isCancelled, self.selectedSerial == serial else { return }
+            self.rootMode = mode
             await self.refreshLiveStatus(client: client, serial: serial)
+            guard !Task.isCancelled, self.selectedSerial == serial else { return }
             if self.lastListingFailed {
                 await self.reloadCurrentPathNow()   // path needed root after all
             }
@@ -623,8 +832,10 @@ final class BrowserViewModel: ObservableObject {
 
     private func refreshLiveStatus(client: AdbClient, serial: String) async {
         var status = await client.fetchStatus(serial: serial)
+        guard !Task.isCancelled, selectedSerial == serial else { return }
         if status.seedSource == "preset" || status.seedHex == nil {
             status.seedHex = await wallpaperSeedHex(client: client, serial: serial) ?? status.seedHex
+            guard !Task.isCancelled, selectedSerial == serial else { return }
         }
         deviceStatus = status
         let newTheme = DeviceTheme.from(hex: status.seedHex)
@@ -641,6 +852,7 @@ final class BrowserViewModel: ObservableObject {
             return wallpaperThemeHex
         }
         let dir = Self.makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
         guard let url = try? await client.pullWallpaper(to: dir, serial: serial, suAvailable: suAvailable),
               let hex = Self.averageImageHex(at: url) else {
             return wallpaperThemeHex
@@ -961,6 +1173,11 @@ final class BrowserViewModel: ObservableObject {
         }
     }
 
+    func cancelPackageEnrichment() {
+        packageMetadataTask?.cancel()
+        packageMetadataTask = nil
+    }
+
     private func enrichPackages(client: AdbClient, serial: String) {
         packageMetadataTask = Task { [weak self] in
             guard let self else { return }
@@ -978,7 +1195,7 @@ final class BrowserViewModel: ObservableObject {
                     }
                 }
                 for await enriched in group {
-                    guard let enriched, !Task.isCancelled else { continue }
+                    guard let enriched, !Task.isCancelled, self.selectedSerial == serial else { continue }
                     if let index = self.packages.firstIndex(where: { $0.id == enriched.id }) {
                         self.packages[index] = enriched
                     }
@@ -1019,8 +1236,8 @@ final class BrowserViewModel: ObservableObject {
         Task {
             await withStatus("Uninstalling \(package.shortName)…") {
                 try await client.uninstallPackage(package.name, serial: serial)
+                self.packages.removeAll { $0.id == package.id }
             }
-            packages.removeAll { $0.id == package.id }
         }
     }
 
@@ -1131,19 +1348,29 @@ final class BrowserViewModel: ObservableObject {
         await withStatus("\(isCut ? "Moving" : "Copying") \(sources.count) item(s)…") {
             for src in sources {
                 let name = (src as NSString).lastPathComponent
+                // Prevent moving or copying a folder into itself or one of its descendants.
+                if dest == src || dest.hasPrefix(src == "/" ? "/" : src + "/") {
+                    throw AdbError(message: "Cannot \(isCut ? "move" : "copy") “\(name)” into itself.")
+                }
                 var targetName = name
+                let defaultTarget = self.join(dest, name)
                 if existing.contains(name) {
                     switch resolution {
                     case .skip, nil:
                         continue   // skipped items stay on the clipboard
                     case .replace:
-                        try await client.delete(path: self.join(dest, name), serial: serial, su: self.useSu)
+                        if defaultTarget == src {
+                            // Pasting an item onto itself is a no-op; never delete the source!
+                            continue
+                        }
+                        try await client.delete(path: defaultTarget, serial: serial, su: self.useSu)
                     case .keepBoth:
                         targetName = Self.availableName(name, existing: taken)
                     }
                 }
                 taken.insert(targetName)
                 let target = self.join(dest, targetName)
+                if target == src { continue }
                 if isCut {
                     try await client.move(from: src, to: target, serial: serial, su: self.useSu)
                     moved.insert(src)
@@ -1582,26 +1809,38 @@ final class BrowserViewModel: ObservableObject {
     // MARK: - Storage sunburst
 
     func loadUsage(force: Bool = false) {
-        guard let client, let serial = selectedSerial else { return }
+        usageTask?.cancel()
+        guard let client, let serial = selectedSerial else {
+            isMeasuring = false
+            return
+        }
         let path = currentPath
         let key = serial + ":" + path
         if !force, let cached = usageCache[key] {
+            isMeasuring = false
             usageTree = cached
             return
         }
         usageTree = nil
         isMeasuring = true
-        Task {
+        usageTask = Task { [weak self] in
+            guard let self else { return }
             do {
-                let entries = try await client.diskUsage(path: path, serial: serial, su: useSu)
-                if self.currentPath == path, let tree = UsageNode.build(root: path, entries: entries) {
+                let entries = try await client.diskUsage(path: path, serial: serial, su: self.useSu)
+                guard !Task.isCancelled, self.selectedSerial == serial, self.currentPath == path else { return }
+                if let tree = UsageNode.build(root: path, entries: entries) {
                     self.usageCache[key] = tree
                     self.usageTree = tree
                 }
+            } catch is CancellationError {
+                return
             } catch let e as AdbError {
+                guard !Task.isCancelled, self.selectedSerial == serial, self.currentPath == path else { return }
                 self.error = e
             } catch {}
-            self.isMeasuring = false
+            if !Task.isCancelled, self.selectedSerial == serial, self.currentPath == path {
+                self.isMeasuring = false
+            }
         }
     }
 
@@ -1643,11 +1882,15 @@ final class BrowserViewModel: ObservableObject {
     }
 
     private func withStatus(_ message: String, _ body: () async throws -> Void) async {
+        busyCount += 1
         isBusy = true
         statusMessage = message
         defer {
-            isBusy = false
-            statusMessage = ""
+            busyCount = max(0, busyCount - 1)
+            if busyCount == 0 {
+                isBusy = false
+                statusMessage = ""
+            }
         }
         do {
             try await body()

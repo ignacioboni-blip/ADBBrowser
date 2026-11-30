@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 
 struct ShellResult {
@@ -21,7 +22,8 @@ struct ShellResult {
 }
 
 /// Thin async wrapper around the adb binary. All methods are safe to call
-/// from any task; each invocation spawns its own short-lived process.
+/// from any task; shell commands reuse per-device persistent shells while
+/// transfers and control commands spawn short-lived processes.
 final class AdbClient: Sendable {
     let adbPath: String
 
@@ -34,15 +36,23 @@ final class AdbClient: Sendable {
     static func resolveAdbPath() -> String? {
         if let custom = UserDefaults.standard.string(forKey: "adbPath")?
             .trimmingCharacters(in: .whitespacesAndNewlines),
-           FileManager.default.isExecutableFile(atPath: custom) {
-            return custom
+           !custom.isEmpty {
+            let expanded = (custom as NSString).expandingTildeInPath
+            if FileManager.default.isExecutableFile(atPath: expanded) {
+                return expanded
+            }
         }
         var candidates = [
             NSHomeDirectory() + "/Library/Android/sdk/platform-tools/adb",
             "/opt/homebrew/bin/adb",
             "/usr/local/bin/adb",
+            "/opt/homebrew/share/android-commandlinetools/platform-tools/adb",
+            "/usr/local/share/android-commandlinetools/platform-tools/adb",
         ]
-        if let home = ProcessInfo.processInfo.environment["ANDROID_HOME"] {
+        if let sdkRoot = ProcessInfo.processInfo.environment["ANDROID_SDK_ROOT"], !sdkRoot.isEmpty {
+            candidates.insert(sdkRoot + "/platform-tools/adb", at: 0)
+        }
+        if let home = ProcessInfo.processInfo.environment["ANDROID_HOME"], !home.isEmpty {
             candidates.insert(home + "/platform-tools/adb", at: 0)
         }
         for path in candidates where FileManager.default.isExecutableFile(atPath: path) {
@@ -53,10 +63,15 @@ final class AdbClient: Sendable {
 
     static func resolveAapt2Path() -> String? {
         var roots: [String] = []
-        if let home = ProcessInfo.processInfo.environment["ANDROID_HOME"] {
+        if let home = ProcessInfo.processInfo.environment["ANDROID_HOME"], !home.isEmpty {
             roots.append(home + "/build-tools")
         }
+        if let sdkRoot = ProcessInfo.processInfo.environment["ANDROID_SDK_ROOT"], !sdkRoot.isEmpty {
+            roots.append(sdkRoot + "/build-tools")
+        }
         roots.append(NSHomeDirectory() + "/Library/Android/sdk/build-tools")
+        roots.append("/opt/homebrew/share/android-commandlinetools/build-tools")
+        roots.append("/usr/local/share/android-commandlinetools/build-tools")
 
         for root in roots {
             guard let versions = try? FileManager.default.contentsOfDirectory(atPath: root) else { continue }
@@ -79,6 +94,7 @@ final class AdbClient: Sendable {
     static let serverEnvironment: [String: String] = {
         var env = ProcessInfo.processInfo.environment
         env["ADB_MDNS_OPENSCREEN"] = "0"
+        env["ADB_MDNS"] = "1"
         return env
     }()
 
@@ -92,11 +108,20 @@ final class AdbClient: Sendable {
     /// Restart the adb server so it picks up `serverEnvironment` (needed when a
     /// server started by something else — with the broken backend — is running).
     func restartServer() async {
+        await shellPool.invalidateAll()
         _ = try? await run(["kill-server"], timeout: 10)
         _ = try? await run(["start-server"], timeout: 20)
     }
 
-    private struct RawResult {
+    func shutdown() async {
+        await shellPool.invalidateAll()
+    }
+
+    func invalidateShells(for serial: String) async {
+        await shellPool.invalidate(serial: serial)
+    }
+
+    fileprivate struct RawResult {
         let stdout: Data
         let stderr: Data
         let exitCode: Int32
@@ -105,154 +130,121 @@ final class AdbClient: Sendable {
     private func run(_ arguments: [String], timeout: TimeInterval) async throws -> ShellResult {
         let raw = try await runRaw(arguments, timeout: timeout)
         return ShellResult(
-            stdout: String(data: raw.stdout, encoding: .utf8) ?? "",
-            stderr: String(data: raw.stderr, encoding: .utf8) ?? "",
+            stdout: String(decoding: raw.stdout, as: UTF8.self),
+            stderr: String(decoding: raw.stderr, as: UTF8.self),
             exitCode: raw.exitCode
         )
     }
 
     private func runRaw(_ arguments: [String], timeout: TimeInterval) async throws -> RawResult {
-        let adbPath = self.adbPath
-        let box = ProcessBox()
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                if box.isCancelled {
-                    continuation.resume(throwing: CancellationError())
-                    return
-                }
-                let process = Process()
-                process.executableURL = URL(fileURLWithPath: adbPath)
-                process.arguments = arguments
-                process.environment = AdbClient.serverEnvironment
-
-                let outPipe = Pipe()
-                let errPipe = Pipe()
-                process.standardOutput = outPipe
-                process.standardError = errPipe
-
-                let group = DispatchGroup()
-                var outData = Data()
-                var errData = Data()
-
-                group.enter()
-                DispatchQueue.global().async {
-                    outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-                    group.leave()
-                }
-                group.enter()
-                DispatchQueue.global().async {
-                    errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-                    group.leave()
-                }
-
-                do {
-                    try process.run()
-                } catch {
-                    continuation.resume(throwing: AdbError(message: "Could not launch adb: \(error.localizedDescription)"))
-                    return
-                }
-                box.attach(process)
-
-                let timedOut = LockedFlag()
-                DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
-                    if process.isRunning {
-                        timedOut.set()
-                        process.terminate()
-                    }
-                }
-
-                DispatchQueue.global().async {
-                    process.waitUntilExit()
-                    group.wait()
-                    if box.isCancelled {
-                        continuation.resume(throwing: CancellationError())
-                    } else if timedOut.value {
-                        continuation.resume(throwing: AdbError(message: "adb command timed out: adb \(arguments.joined(separator: " "))"))
-                    } else {
-                        continuation.resume(returning: RawResult(
-                            stdout: outData,
-                            stderr: errData,
-                            exitCode: process.terminationStatus
-                        ))
-                    }
-                }
-            }
-        } onCancel: {
-            box.cancel()
-        }
+        try await Self.runProcess(
+            executable: adbPath,
+            arguments: arguments,
+            environment: AdbClient.serverEnvironment,
+            timeout: timeout,
+            timeoutMessage: "adb command timed out: adb \(arguments.joined(separator: " "))"
+        )
     }
 
     private static func runLocal(_ executable: String, _ arguments: [String], timeout: TimeInterval) async throws -> ShellResult {
         let raw = try await runLocalRaw(executable, arguments, timeout: timeout)
         return ShellResult(
-            stdout: String(data: raw.stdout, encoding: .utf8) ?? "",
-            stderr: String(data: raw.stderr, encoding: .utf8) ?? "",
+            stdout: String(decoding: raw.stdout, as: UTF8.self),
+            stderr: String(decoding: raw.stderr, as: UTF8.self),
             exitCode: raw.exitCode
         )
     }
 
     private static func runLocalRaw(_ executable: String, _ arguments: [String], timeout: TimeInterval) async throws -> RawResult {
-        let box = ProcessBox()
+        try await runProcess(
+            executable: executable,
+            arguments: arguments,
+            environment: nil,
+            timeout: timeout,
+            timeoutMessage: "\(executable) timed out"
+        )
+    }
+
+    /// Non-blocking Process runner using `readabilityHandler` + `terminationHandler`
+    /// (zero blocked GCD threads per invocation), cancellable timeout work item,
+    /// and SIGTERM -> SIGKILL escalation.
+    private static func runProcess(
+        executable: String,
+        arguments: [String],
+        environment: [String: String]?,
+        timeout: TimeInterval,
+        timeoutMessage: String
+    ) async throws -> RawResult {
+        let state = ProcessRunState()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                if box.isCancelled {
+                if state.begin(continuation: continuation) == false {
                     continuation.resume(throwing: CancellationError())
                     return
                 }
+
                 let process = Process()
                 process.executableURL = URL(fileURLWithPath: executable)
                 process.arguments = arguments
+                if let environment {
+                    process.environment = environment
+                }
 
                 let outPipe = Pipe()
                 let errPipe = Pipe()
                 process.standardOutput = outPipe
                 process.standardError = errPipe
 
-                let group = DispatchGroup()
-                var outData = Data()
-                var errData = Data()
+                let outHandle = outPipe.fileHandleForReading
+                let errHandle = errPipe.fileHandleForReading
 
-                group.enter()
-                DispatchQueue.global().async {
-                    outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-                    group.leave()
+                let timeoutWork = DispatchWorkItem {
+                    state.timeout(message: timeoutMessage)
                 }
-                group.enter()
-                DispatchQueue.global().async {
-                    errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-                    group.leave()
+
+                outHandle.readabilityHandler = { handle in
+                    let data = handle.availableData
+                    if data.isEmpty {
+                        handle.readabilityHandler = nil
+                        try? handle.close()
+                        state.finishStdout()
+                    } else {
+                        state.appendStdout(data)
+                    }
+                }
+
+                errHandle.readabilityHandler = { handle in
+                    let data = handle.availableData
+                    if data.isEmpty {
+                        handle.readabilityHandler = nil
+                        try? handle.close()
+                        state.finishStderr()
+                    } else {
+                        state.appendStderr(data)
+                    }
+                }
+
+                process.terminationHandler = { proc in
+                    state.markTerminated(status: proc.terminationStatus)
                 }
 
                 do {
                     try process.run()
                 } catch {
-                    continuation.resume(throwing: AdbError(message: "Could not launch \(executable): \(error.localizedDescription)"))
+                    outHandle.readabilityHandler = nil
+                    errHandle.readabilityHandler = nil
+                    try? outHandle.close()
+                    try? errHandle.close()
+                    state.failLaunch(message: "Could not launch \(executable): \(error.localizedDescription)")
                     return
                 }
-                box.attach(process)
 
-                let timedOut = LockedFlag()
-                DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
-                    if process.isRunning {
-                        timedOut.set()
-                        process.terminate()
-                    }
-                }
-
-                DispatchQueue.global().async {
-                    process.waitUntilExit()
-                    group.wait()
-                    if box.isCancelled {
-                        continuation.resume(throwing: CancellationError())
-                    } else if timedOut.value {
-                        continuation.resume(throwing: AdbError(message: "\(executable) timed out"))
-                    } else {
-                        continuation.resume(returning: RawResult(stdout: outData, stderr: errData, exitCode: process.terminationStatus))
-                    }
+                if state.attach(process: process, outHandle: outHandle, errHandle: errHandle, timeoutWork: timeoutWork) {
+                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: timeoutWork)
                 }
             }
         } onCancel: {
-            box.cancel()
+            state.cancel()
         }
     }
 
@@ -266,8 +258,8 @@ final class AdbClient: Sendable {
     private let shellPool = ShellPool()
 
     /// Run a shell command on the device via a persistent `adb shell`
-    /// (root shell when `su`), falling back to a one-shot invocation if the
-    /// persistent shell hiccups (device reconnect, su death, …).
+    /// (root shell when `su`), falling back to a one-shot invocation only if
+    /// the persistent shell transport itself dies (device reconnect, su death).
     /// Slow commands must pass `lane: .bulk` so they never block navigation.
     func shell(_ command: String, serial: String, su: Bool, timeout: TimeInterval = 25,
                lane: ShellLane = .interactive) async throws -> ShellResult {
@@ -276,9 +268,11 @@ final class AdbClient: Sendable {
             return try await persistent.run(command, timeout: timeout)
         } catch is CancellationError {
             throw CancellationError()
-        } catch {
+        } catch is ShellTransportError {
             try Task.checkCancellation()
             return try await oneShotShell(command, serial: serial, su: su, timeout: timeout)
+        } catch {
+            throw error
         }
     }
 
@@ -286,18 +280,27 @@ final class AdbClient: Sendable {
     /// state — used as fallback and for root-mode probes.
     func oneShotShell(_ command: String, serial: String, su: Bool, timeout: TimeInterval = 25) async throws -> ShellResult {
         let full = su ? "su -c \(Self.quote(command))" : command
-        return try await run(["-s", serial, "shell", full], timeout: timeout)
+        return try await run(["-s", serial, "shell", "-T", full], timeout: timeout)
     }
 
     // MARK: devices & root
 
-    func listDevices() async throws -> [DeviceInfo] {
+    /// Raw (un-deduplicated) `adb devices -l` entries. Needed by wireless
+    /// auto-reconnect so it sees every active transport without being fooled by
+    /// UI deduplication.
+    func listRawDevices() async throws -> [DeviceInfo] {
         let result = try await run(["devices", "-l"], timeout: 15)
         guard result.ok else { throw AdbError(message: "adb devices failed: \(result.combinedError)") }
 
         var devices: [DeviceInfo] = []
-        for line in result.stdout.split(separator: "\n").dropFirst() {
-            let tokens = line.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
+        for rawLine in result.stdout.split(separator: "\n") {
+            let line = String(rawLine).trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty
+                || line.hasPrefix("*")
+                || line.lowercased().hasPrefix("list of devices") {
+                continue
+            }
+            let tokens = line.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
             guard tokens.count >= 2 else { continue }
             let serial = tokens[0]
             let state = tokens[1]
@@ -310,7 +313,11 @@ final class AdbClient: Sendable {
             devices.append(DeviceInfo(serial: serial, state: state, model: model,
                                       deviceCodename: codename, product: product))
         }
-        return DeviceInfo.deduplicated(devices)
+        return devices
+    }
+
+    func listDevices() async throws -> [DeviceInfo] {
+        DeviceInfo.deduplicated(try await listRawDevices())
     }
 
     /// Detect how we can get root without restarting adbd. Uses one-shot
@@ -330,35 +337,80 @@ final class AdbClient: Sendable {
 
     // MARK: live device presence
 
-    /// Battery, storage and Material You seed color. Best-effort: any probe
-    /// that fails just leaves its field nil.
+    /// Battery, storage and Material You seed color in one shell round-trip.
+    /// Best-effort: any probe that fails just leaves its field nil.
     func fetchStatus(serial: String) async -> DeviceStatus {
         var status = DeviceStatus()
 
-        if let r = try? await shell("dumpsys battery", serial: serial, su: false, timeout: 15, lane: .bulk), r.ok {
-            for line in r.stdout.split(separator: "\n") {
+        let script = """
+        echo __ADBB_BATT__
+        dumpsys battery 2>/dev/null
+        echo __ADBB_DF__
+        df -kP /data 2>/dev/null || df -k /data 2>/dev/null || df -k /sdcard 2>/dev/null
+        echo __ADBB_THEME__
+        settings get secure theme_customization_overlay_packages 2>/dev/null
+        """
+        guard let r = try? await shell(script, serial: serial, su: false, timeout: 15, lane: .bulk) else {
+            return status
+        }
+
+        enum Section { case none, batt, df, theme }
+        var section: Section = .none
+        var dfLines: [String] = []
+        var themeLines: [String] = []
+
+        for rawLine in r.stdout.split(separator: "\n", omittingEmptySubsequences: false) {
+            let line = String(rawLine).trimmingCharacters(in: .init(charactersIn: "\r"))
+            switch line {
+            case "__ADBB_BATT__": section = .batt; continue
+            case "__ADBB_DF__": section = .df; continue
+            case "__ADBB_THEME__": section = .theme; continue
+            default: break
+            }
+
+            switch section {
+            case .none:
+                break
+            case .batt:
                 let t = line.trimmingCharacters(in: .whitespaces)
                 if t.hasPrefix("level:"), let v = Int(t.dropFirst(6).trimmingCharacters(in: .whitespaces)) {
                     status.batteryLevel = v
                 }
-                if t == "AC powered: true" || t == "USB powered: true" || t == "Wireless powered: true" {
+                if t == "AC powered: true"
+                    || t == "USB powered: true"
+                    || t == "Wireless powered: true"
+                    || t == "Dock powered: true" {
                     status.isCharging = true
+                }
+            case .df:
+                if !line.trimmingCharacters(in: .whitespaces).isEmpty {
+                    dfLines.append(line)
+                }
+            case .theme:
+                if !line.trimmingCharacters(in: .whitespaces).isEmpty {
+                    themeLines.append(line)
                 }
             }
         }
 
-        if let r = try? await shell("df /data", serial: serial, su: false, timeout: 15, lane: .bulk), r.ok,
-           let last = r.stdout.split(separator: "\n").last {
-            let tok = last.split(separator: " ", omittingEmptySubsequences: true)
-            if tok.count >= 4, let totalKB = Int64(tok[1]), let availKB = Int64(tok[3]) {
+        // Parse `df -k` output from the bottom up, handling both single-line
+        // (`fs total used avail pct mount`) and wrapped continuation lines
+        // (`total used avail pct mount`).
+        for line in dfLines.reversed() {
+            let tok = line.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+            if tok.count >= 5, let totalKB = Int64(tok[1]), let availKB = Int64(tok[3]) {
                 status.totalBytes = totalKB * 1024
                 status.freeBytes = availKB * 1024
+                break
+            } else if tok.count >= 4, let totalKB = Int64(tok[0]), let availKB = Int64(tok[2]) {
+                status.totalBytes = totalKB * 1024
+                status.freeBytes = availKB * 1024
+                break
             }
         }
 
-        if let r = try? await shell("settings get secure theme_customization_overlay_packages",
-                                    serial: serial, su: false, timeout: 15, lane: .bulk), r.ok,
-           let data = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines).data(using: .utf8),
+        let themeRaw = themeLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        if let data = themeRaw.data(using: .utf8),
            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             status.seedHex = (obj["android.theme.customization.system_palette"] as? String)
                 ?? (obj["android.theme.customization.accent_color"] as? String)
@@ -373,10 +425,12 @@ final class AdbClient: Sendable {
         if suAvailable,
            let r = try? await oneShotShell(command, serial: serial, su: true, timeout: 10),
            r.ok {
-            return r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            let sig = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !sig.isEmpty { return sig }
         }
         if let r = try? await oneShotShell(command, serial: serial, su: false, timeout: 10), r.ok {
-            return r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            let sig = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !sig.isEmpty { return sig }
         }
         return nil
     }
@@ -392,17 +446,19 @@ final class AdbClient: Sendable {
 
     /// Recursive case-insensitive filename search, capped at 80 results.
     func find(query: String, under root: String, serial: String, su: Bool) async -> [String] {
-        let cmd = "find \(Self.quote(root)) -iname \(Self.quote("*\(query)*")) 2>/dev/null | head -80"
+        // Trailing slash makes toybox `find` follow symlinked roots like `/sdcard`.
+        let target = root.hasSuffix("/") ? root : root + "/"
+        let cmd = "find \(Self.quote(target)) -iname \(Self.quote("*\(query)*")) 2>/dev/null | head -80"
         guard let r = try? await shell(cmd, serial: serial, su: su, timeout: 60, lane: .bulk) else { return [] }
         return r.stdout
             .split(separator: "\n")
-            .map { String($0).trimmingCharacters(in: .init(charactersIn: "\r")) }
+            .map { Self.normalizeDevicePath(String($0).trimmingCharacters(in: .init(charactersIn: "\r"))) }
             .filter { $0.hasPrefix("/") && $0 != root }
     }
 
     /// Recursive disk usage (`du -a -k -d N`) including files, for the
     /// storage sunburst. Returns (path, bytes) pairs; paths are normalized
-    /// without trailing slashes.
+    /// without repeated or trailing slashes.
     func diskUsage(path: String, serial: String, su: Bool, depth: Int = 3) async throws -> [(path: String, bytes: Int64)] {
         // Trailing slash so du follows symlinked roots like /sdcard.
         let target = path.hasSuffix("/") ? path : path + "/"
@@ -413,11 +469,11 @@ final class AdbClient: Sendable {
         for line in result.stdout.split(separator: "\n") {
             guard let tab = line.firstIndex(where: { $0 == "\t" || $0 == " " }),
                   let kb = Int64(line[..<tab].trimmingCharacters(in: .whitespaces)) else { continue }
-            var p = String(line[line.index(after: tab)...])
+            let rawPath = String(line[line.index(after: tab)...])
                 .trimmingCharacters(in: .whitespaces)
                 .trimmingCharacters(in: .init(charactersIn: "\r"))
-            while p.count > 1 && p.hasSuffix("/") { p.removeLast() }
-            entries.append((p, kb * 1024))
+            let normalized = Self.normalizeDevicePath(rawPath)
+            entries.append((normalized, kb * 1024))
         }
         if entries.isEmpty {
             throw AdbError(message: "Could not measure \(path): \(result.combinedError)")
@@ -425,9 +481,21 @@ final class AdbClient: Sendable {
         return entries
     }
 
+    /// Collapse repeated slashes (`//` -> `/`) and drop trailing slashes (except `/`).
+    private static func normalizeDevicePath(_ raw: String) -> String {
+        var p = raw
+        while p.contains("//") {
+            p = p.replacingOccurrences(of: "//", with: "/")
+        }
+        while p.count > 1 && p.hasSuffix("/") {
+            p.removeLast()
+        }
+        return p
+    }
+
     /// Current byte size of a remote file (used for push progress).
     func statSize(path: String, serial: String, su: Bool) async -> Int64? {
-        guard let r = try? await shell("stat -c %s \(Self.quote(path))", serial: serial, su: su, timeout: 10, lane: .bulk),
+        guard let r = try? await shell("stat -c %s \(Self.quote(path)) 2>/dev/null", serial: serial, su: su, timeout: 10, lane: .bulk),
               r.ok else { return nil }
         return Int64(r.stdout.trimmingCharacters(in: .whitespacesAndNewlines))
     }
@@ -449,8 +517,8 @@ final class AdbClient: Sendable {
     }
 
     func isDirectory(path: String, serial: String, su: Bool) async -> Bool {
-        guard let r = try? await shell("test -d \(Self.quote(path)) && echo D", serial: serial, su: su) else { return false }
-        return r.stdout.contains("D")
+        guard let r = try? await shell("test -d \(Self.quote(path))", serial: serial, su: su) else { return false }
+        return r.ok
     }
 
     // MARK: device-side file operations
@@ -480,53 +548,75 @@ final class AdbClient: Sendable {
     // MARK: wireless pairing / connection
 
     /// True when the running adb server is using the broken openscreen mDNS
-    /// backend — i.e. it was started by something else (Android Studio, a
-    /// terminal) without `serverEnvironment`. On that backend `adb pair`
-    /// faults and `adb mdns services` comes back empty, so wireless devices
-    /// are never rediscovered after Android rotates the debugging port.
-    func serverUsesOpenscreen() async -> Bool {
+    /// backend or has mDNS disabled — i.e. it was started by something else
+    /// (Android Studio, a terminal) without `serverEnvironment`. On openscreen
+    /// `adb pair` faults and `adb mdns services` comes back empty, so wireless
+    /// devices are never rediscovered after Android rotates the debugging port.
+    func serverNeedsMdnsRestart() async -> Bool {
         guard let r = try? await run(["mdns", "check"], timeout: 8) else { return false }
-        return r.combinedOutput.localizedCaseInsensitiveContains("openscreen")
+        let out = r.combinedOutput
+        return out.localizedCaseInsensitiveContains("openscreen")
+            || out.localizedCaseInsensitiveContains("mdns daemon unavailable")
     }
 
     /// `adb pair HOST:PORT CODE` — pairs with the phone's "Pair with code" dialog.
     func pair(endpoint: String, code: String) async throws {
         let r = try await run(["pair", endpoint, code], timeout: 30)
         let out = (r.stdout + "\n" + r.stderr).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard out.localizedCaseInsensitiveContains("success") else {
-            let reason = out.split(separator: "\n").last.map(String.init)?
-                .trimmingCharacters(in: .whitespaces) ?? ""
+        // Check for "successfully paired" specifically so "* daemon started successfully"
+        // cannot trigger a false positive when pairing actually failed.
+        let paired = r.ok && out.localizedCaseInsensitiveContains("successfully paired")
+        guard paired else {
+            let reason = out.split(separator: "\n")
+                .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty && !$0.hasPrefix("*") }
+                .last ?? ""
             throw AdbError(message: reason.isEmpty ? "Pairing failed — check the code and address." : reason)
         }
     }
 
     /// `adb connect HOST:PORT` — connects to an already-paired device.
-    func connect(endpoint: String, timeout: TimeInterval = 30) async throws {
+    /// Returns true if adb reported "already connected".
+    @discardableResult
+    func connect(endpoint: String, timeout: TimeInterval = 30) async throws -> Bool {
         let r = try await run(["connect", endpoint], timeout: timeout)
-        let out = (r.stdout + "\n" + r.stderr).lowercased()
-        guard out.contains("connected to") || out.contains("already connected") else {
-            let reason = (r.stdout + "\n" + r.stderr).split(separator: "\n").last.map(String.init)?
-                .trimmingCharacters(in: .whitespaces) ?? ""
+        let combined = (r.stdout + "\n" + r.stderr)
+        let lines = combined.split(separator: "\n")
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && !$0.hasPrefix("*") }
+        let relevant = lines.joined(separator: "\n").lowercased()
+        let alreadyConnected = relevant.contains("already connected")
+        let connected = (relevant.contains("connected to") || alreadyConnected)
+            && !relevant.contains("failed to connect")
+            && !relevant.contains("cannot connect")
+            && !relevant.contains("unable to connect")
+        guard connected else {
+            let reason = lines.last ?? ""
             throw AdbError(message: reason.isEmpty ? "Could not connect to \(endpoint)." : reason)
         }
+        return alreadyConnected
     }
 
     func disconnect(endpoint: String) async {
+        await shellPool.invalidate(serial: endpoint)
         _ = try? await run(["disconnect", endpoint], timeout: 10)
     }
 
     func diagnostics(knownWirelessEndpoints: [String]) async -> ConnectionDiagnostics {
         async let version = run(["version"], timeout: 8)
+        async let mdnsCheck = run(["mdns", "check"], timeout: 8)
         async let devices = run(["devices", "-l"], timeout: 10)
         async let mdns = run(["mdns", "services"], timeout: 12)
 
         let versionResult = try? await version
+        let mdnsCheckResult = try? await mdnsCheck
         let devicesResult = try? await devices
         let mdnsResult = try? await mdns
 
         return ConnectionDiagnostics(
             adbPath: adbPath,
             adbVersion: versionResult?.combinedOutput ?? "Could not read adb version",
+            mdnsCheckOutput: mdnsCheckResult?.combinedOutput ?? "Could not check adb mDNS backend",
             devicesOutput: devicesResult?.combinedOutput ?? "Could not read adb devices",
             mdnsOutput: mdnsResult?.combinedOutput ?? "Could not read adb mDNS services",
             knownWirelessEndpoints: knownWirelessEndpoints,
@@ -538,11 +628,28 @@ final class AdbClient: Sendable {
     func mdnsServices() async -> [MdnsService] {
         guard let r = try? await run(["mdns", "services"], timeout: 12), r.ok else { return [] }
         var services: [MdnsService] = []
-        for line in r.stdout.split(separator: "\n").dropFirst() {
-            let cols = line.split(whereSeparator: { $0 == "\t" || $0 == " " })
-                .map(String.init).filter { !$0.isEmpty }
-            guard cols.count >= 3, cols[2].contains(":") else { continue }
-            services.append(MdnsService(name: cols[0], type: cols[1], endpoint: cols[2]))
+        for rawLine in r.stdout.split(separator: "\n") {
+            let line = String(rawLine).trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty
+                || line.hasPrefix("*")
+                || line.lowercased().hasPrefix("list of ") {
+                continue
+            }
+            // Prefer tab-delimited columns so mDNS instance names containing spaces stay intact.
+            var cols = line.split(separator: "\t", omittingEmptySubsequences: true)
+                .map { String($0).trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+            if cols.count < 3 {
+                cols = line.split(whereSeparator: { $0 == "\t" || $0 == " " })
+                    .map(String.init)
+                    .filter { !$0.isEmpty }
+            }
+            guard cols.count >= 3 else { continue }
+            let endpoint = cols[cols.count - 1]
+            let type = cols[cols.count - 2]
+            let name = cols[..<(cols.count - 2)].joined(separator: " ")
+            guard EndpointAddress.parse(endpoint) != nil else { continue }
+            services.append(MdnsService(name: name, type: type, endpoint: endpoint))
         }
         return services
     }
@@ -557,34 +664,44 @@ final class AdbClient: Sendable {
             process.arguments = ["-s", serial, "logcat", "-v", "threadtime", "-T", "1"]
             process.environment = AdbClient.serverEnvironment
             let outPipe = Pipe()
+            let errPipe = Pipe()
             process.standardOutput = outPipe
-            process.standardError = Pipe()
+            process.standardError = errPipe
 
+            let readHandle = outPipe.fileHandleForReading
             var buffer = Data()
-            outPipe.fileHandleForReading.readabilityHandler = { handle in
+            readHandle.readabilityHandler = { handle in
                 let data = handle.availableData
                 if data.isEmpty {
                     handle.readabilityHandler = nil
+                    try? handle.close()
                     continuation.finish()
                     return
                 }
                 buffer.append(data)
                 while let newline = buffer.firstIndex(of: 10) {
-                    let lineData = buffer[..<newline]
+                    var lineData = buffer[..<newline]
                     buffer.removeSubrange(...newline)
-                    if let line = String(data: lineData, encoding: .utf8), !line.isEmpty {
+                    if lineData.last == 13 { lineData = lineData.dropLast() }
+                    let line = String(decoding: lineData, as: UTF8.self)
+                    if !line.isEmpty {
                         continuation.yield(line)
                     }
                 }
             }
             process.terminationHandler = { _ in continuation.finish() }
             continuation.onTermination = { _ in
-                outPipe.fileHandleForReading.readabilityHandler = nil
+                readHandle.readabilityHandler = nil
+                try? readHandle.close()
+                try? errPipe.fileHandleForReading.close()
                 if process.isRunning { process.terminate() }
             }
             do {
                 try process.run()
             } catch {
+                readHandle.readabilityHandler = nil
+                try? readHandle.close()
+                try? errPipe.fileHandleForReading.close()
                 continuation.finish()
             }
         }
@@ -620,8 +737,12 @@ final class AdbClient: Sendable {
     /// Resolved once — walking build-tools directories per package is wasted work.
     static let aapt2Path: String? = resolveAapt2Path()
 
+    private struct CachedPackageMeta: Codable {
+        var label: String?
+    }
+
     func enrichPackage(_ package: AndroidPackage, serial: String) async -> AndroidPackage {
-        guard let aapt2 = Self.aapt2Path else { return package }
+        guard let aapt2 = Self.aapt2Path, !Task.isCancelled else { return package }
         // Key the cache by install path: Android gives every app update a new
         // /data/app/~~…/ directory, so an updated app never shows the previous
         // version's label or icon.
@@ -632,11 +753,25 @@ final class AdbClient: Sendable {
             .appendingPathComponent("\(package.name)-\(digest)", isDirectory: true)
         try? FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
 
-        let apkURL = workDir.appendingPathComponent("base.apk")
-        if !FileManager.default.fileExists(atPath: apkURL.path) {
-            let pulled = try? await run(["-s", serial, "pull", package.apkPath, apkURL.path], timeout: 45)
-            guard pulled?.ok == true else { return package }
+        let metaURL = workDir.appendingPathComponent("meta.json")
+        if let cachedIcon = Self.cachedIconURL(in: workDir),
+           let metaData = try? Data(contentsOf: metaURL),
+           let meta = try? JSONDecoder().decode(CachedPackageMeta.self, from: metaData) {
+            var enriched = package
+            enriched.label = meta.label
+            enriched.iconPath = cachedIcon.lastPathComponent == "icon.none" ? nil : cachedIcon.path
+            return enriched
         }
+
+        // Pull APKs into a scratch folder inside workDir and always delete them
+        // once metadata + icon are extracted so temp storage doesn't grow by GBs.
+        let scratchDir = workDir.appendingPathComponent("tmp-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try? FileManager.default.createDirectory(at: scratchDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: scratchDir) }
+
+        let apkURL = scratchDir.appendingPathComponent("base.apk")
+        let pulled = try? await run(["-s", serial, "pull", package.apkPath, apkURL.path], timeout: 45)
+        guard pulled?.ok == true, !Task.isCancelled else { return package }
 
         var enriched = package
         var declaredIcon: String?
@@ -645,12 +780,24 @@ final class AdbClient: Sendable {
             enriched.label = Self.bestApplicationLabel(from: badging.stdout)
             declaredIcon = Self.bestIconPath(from: badging.stdout)
         }
+        guard !Task.isCancelled else { return enriched }
 
         if let iconURL = await extractIcon(for: package, declaredIcon: declaredIcon,
-                                           baseURL: apkURL, workDir: workDir, serial: serial) {
+                                           baseURL: apkURL, scratchDir: scratchDir,
+                                           workDir: workDir, serial: serial) {
             enriched.iconPath = iconURL.path
         }
+
+        if !Task.isCancelled,
+           let encoded = try? JSONEncoder().encode(CachedPackageMeta(label: enriched.label)) {
+            try? encoded.write(to: metaURL, options: .atomic)
+        }
         return enriched
+    }
+
+    private static func cachedIconURL(in workDir: URL) -> URL? {
+        try? FileManager.default.contentsOfDirectory(at: workDir, includingPropertiesForKeys: nil)
+            .first(where: { $0.lastPathComponent.hasPrefix("icon.") })
     }
 
     /// Find a raster launcher icon for the package. The badging-declared
@@ -660,10 +807,8 @@ final class AdbClient: Sendable {
     /// density splits and scanning every available APK for the best
     /// launcher-looking bitmap.
     private func extractIcon(for package: AndroidPackage, declaredIcon: String?,
-                             baseURL: URL, workDir: URL, serial: String) async -> URL? {
-        if let cached = try? FileManager.default.contentsOfDirectory(at: workDir, includingPropertiesForKeys: nil)
-            .first(where: { $0.lastPathComponent.hasPrefix("icon.") }) {
-            // "icon.none" caches a failed search so refreshes don't redo it.
+                             baseURL: URL, scratchDir: URL, workDir: URL, serial: String) async -> URL? {
+        if let cached = Self.cachedIconURL(in: workDir) {
             return cached.lastPathComponent == "icon.none" ? nil : cached
         }
 
@@ -674,12 +819,11 @@ final class AdbClient: Sendable {
 
         // Density splits are small and hold the raster resources.
         for splitPath in await splitApkPaths(package: package.name, serial: serial) {
+            guard !Task.isCancelled else { return nil }
             let splitName = (splitPath as NSString).lastPathComponent
             guard splitName != "base.apk", splitName.localizedCaseInsensitiveContains("dpi") else { continue }
-            let local = workDir.appendingPathComponent(splitName)
-            if !FileManager.default.fileExists(atPath: local.path) {
-                guard (try? await run(["-s", serial, "pull", splitPath, local.path], timeout: 45))?.ok == true else { continue }
-            }
+            let local = scratchDir.appendingPathComponent(splitName)
+            guard (try? await run(["-s", serial, "pull", splitPath, local.path], timeout: 45))?.ok == true else { continue }
             apks.append(local)
             if let declaredIcon, let url = await extractEntry(declaredIcon, from: local, workDir: workDir) {
                 return url
@@ -689,6 +833,7 @@ final class AdbClient: Sendable {
         // Last resort: the best-scoring, largest launcher bitmap in any APK.
         var best: (score: Int, size: Int, apk: URL, entry: String)?
         for apk in apks {
+            guard !Task.isCancelled else { return nil }
             for entry in await Self.zipEntries(in: apk) {
                 let score = Self.iconCandidateScore(entry.name)
                 guard score > 0 else { continue }
@@ -721,7 +866,7 @@ final class AdbClient: Sendable {
         guard let data = try? await Self.runLocalRaw("/usr/bin/unzip", ["-p", apk.path, entry], timeout: 10),
               data.exitCode == 0, !data.stdout.isEmpty else { return nil }
         let dest = workDir.appendingPathComponent("icon.\(ext)")
-        try? data.stdout.write(to: dest)
+        try? data.stdout.write(to: dest, options: .atomic)
         return FileManager.default.fileExists(atPath: dest.path) ? dest : nil
     }
 
@@ -805,10 +950,22 @@ final class AdbClient: Sendable {
         return bitmap.last
     }
 
+    private static func hasSuccessLine(_ text: String) -> Bool {
+        text.split(separator: "\n").contains { line in
+            line.trimmingCharacters(in: .whitespacesAndNewlines)
+                .caseInsensitiveCompare("Success") == .orderedSame
+        }
+    }
+
     func launchPackage(_ package: String, serial: String) async throws {
         let command = "monkey -p \(Self.quote(package)) -c android.intent.category.LAUNCHER 1"
         let r = try await oneShotShell(command, serial: serial, su: false, timeout: 15)
-        guard r.ok else { throw AdbError(message: r.combinedError.isEmpty ? "Could not launch \(package)" : r.combinedError) }
+        let combined = r.combinedOutput
+        guard r.ok,
+              !combined.localizedCaseInsensitiveContains("monkey aborted"),
+              !combined.localizedCaseInsensitiveContains("no activities found") else {
+            throw AdbError(message: r.combinedError.isEmpty ? "Could not launch \(package)" : r.combinedError)
+        }
     }
 
     func forceStopPackage(_ package: String, serial: String) async throws {
@@ -818,14 +975,14 @@ final class AdbClient: Sendable {
 
     func clearPackageData(_ package: String, serial: String) async throws {
         let r = try await oneShotShell("pm clear \(Self.quote(package))", serial: serial, su: false, timeout: 25)
-        guard r.ok, r.stdout.localizedCaseInsensitiveContains("success") else {
+        guard r.ok, Self.hasSuccessLine(r.stdout) else {
             throw AdbError(message: r.combinedError.isEmpty ? "Could not clear \(package)" : r.combinedError)
         }
     }
 
     func uninstallPackage(_ package: String, serial: String) async throws {
         let r = try await run(["-s", serial, "uninstall", package], timeout: 60)
-        guard r.ok, r.stdout.localizedCaseInsensitiveContains("success") else {
+        guard r.ok, Self.hasSuccessLine(r.stdout) else {
             throw AdbError(message: r.combinedError.isEmpty ? "Could not uninstall \(package)" : r.combinedError)
         }
     }
@@ -836,31 +993,54 @@ final class AdbClient: Sendable {
     func installApk(at url: URL, serial: String) async throws {
         let r = try await run(["-s", serial, "install", "-r", url.path], timeout: 600)
         let output = (r.stdout + "\n" + r.stderr).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard r.ok, output.contains("Success") else {
+        guard r.ok, Self.hasSuccessLine(output) else {
             // adb prints the useful reason on the last non-empty line,
             // e.g. INSTALL_FAILED_VERSION_DOWNGRADE.
-            let reason = output.split(separator: "\n").last.map(String.init) ?? "install failed"
+            let reason = output.split(separator: "\n")
+                .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty && !$0.hasPrefix("*") }
+                .last ?? "install failed"
             throw AdbError(message: reason)
         }
     }
 
     // MARK: file metadata (Get Info)
 
+    static func isValidOctal(_ octal: String) -> Bool {
+        let chars = Array(octal)
+        guard chars.count == 3 || chars.count == 4 else { return false }
+        return chars.allSatisfy { $0 >= "0" && $0 <= "7" }
+    }
+
     func chmod(_ octal: String, path: String, serial: String, su: Bool) async throws {
-        try await runOrThrow("chmod \(octal) \(Self.quote(path))", serial: serial, su: su)
+        let trimmed = octal.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard Self.isValidOctal(trimmed) else {
+            throw AdbError(message: "Invalid octal permissions: \(octal)")
+        }
+        try await runOrThrow("chmod \(Self.quote(trimmed)) \(Self.quote(path))", serial: serial, su: su)
     }
 
     func chown(_ ownerGroup: String, path: String, serial: String, su: Bool) async throws {
-        try await runOrThrow("chown \(Self.quote(ownerGroup)) \(Self.quote(path))", serial: serial, su: su)
+        let trimmed = ownerGroup.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != ":" else {
+            throw AdbError(message: "Invalid owner/group")
+        }
+        try await runOrThrow("chown \(Self.quote(trimmed)) \(Self.quote(path))", serial: serial, su: su)
     }
 
-    /// Total size of a file or folder tree (`du -sk`).
+    /// Total size of a file or folder tree (`du -sk`), handling both files and
+    /// symlinked directories cleanly.
     func sizeOf(path: String, serial: String, su: Bool) async -> Int64? {
-        let target = path.hasSuffix("/") ? path : path + "/"
-        guard let r = try? await shell("du -sk \(Self.quote(target))", serial: serial, su: su, timeout: 300, lane: .bulk),
-              let kb = Int64(r.stdout.split(separator: "\t").first?
-                  .trimmingCharacters(in: .whitespaces) ?? "") else { return nil }
-        return kb * 1024
+        let q = Self.quote(path)
+        let cmd = "if [ -d \(q) ]; then du -sk \(Self.quote(path.hasSuffix("/") ? path : path + "/")) 2>/dev/null; else du -sk \(q) 2>/dev/null; fi"
+        guard let r = try? await shell(cmd, serial: serial, su: su, timeout: 300, lane: .bulk) else { return nil }
+        for rawLine in r.stdout.split(separator: "\n").reversed() {
+            let line = String(rawLine).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let sep = line.firstIndex(where: { $0 == "\t" || $0 == " " }),
+                  let kb = Int64(line[..<sep]) else { continue }
+            return kb * 1024
+        }
+        return nil
     }
 
     // MARK: device hot-plug tracking
@@ -875,12 +1055,15 @@ final class AdbClient: Sendable {
             process.arguments = ["track-devices"]
             process.environment = AdbClient.serverEnvironment
             let pipe = Pipe()
+            let errPipe = Pipe()
             process.standardOutput = pipe
-            process.standardError = Pipe()
+            process.standardError = errPipe
 
-            pipe.fileHandleForReading.readabilityHandler = { handle in
+            let readHandle = pipe.fileHandleForReading
+            readHandle.readabilityHandler = { handle in
                 if handle.availableData.isEmpty {
                     handle.readabilityHandler = nil
+                    try? handle.close()
                     continuation.finish()
                 } else {
                     continuation.yield(())
@@ -888,17 +1071,32 @@ final class AdbClient: Sendable {
             }
             process.terminationHandler = { _ in continuation.finish() }
             continuation.onTermination = { _ in
+                readHandle.readabilityHandler = nil
+                try? readHandle.close()
+                try? errPipe.fileHandleForReading.close()
                 if process.isRunning { process.terminate() }
             }
             do {
                 try process.run()
             } catch {
+                readHandle.readabilityHandler = nil
+                try? readHandle.close()
+                try? errPipe.fileHandleForReading.close()
                 continuation.finish()
             }
         }
     }
 
     // MARK: pull / push (with su staging fallback)
+
+    private func cleanupRemoteStage(_ stage: String, serial: String) {
+        // Run in an uncancelled detached task so cancelling a transfer still
+        // removes temporary copies from /data/local/tmp on the phone.
+        let q = Self.quote(stage)
+        Task.detached(priority: .utility) {
+            _ = try? await self.shell("rm -rf \(q)", serial: serial, su: true, timeout: 30, lane: .bulk)
+        }
+    }
 
     /// Pull `remotePath` to `localDir/destName`. If adbd can't read the
     /// path (su-only root), stage a copy in /data/local/tmp first.
@@ -914,24 +1112,30 @@ final class AdbClient: Sendable {
 
         let stage = "/data/local/tmp/.adbbrowse-\(UUID().uuidString.prefix(8))"
         let q = Self.quote
-        // Stage under the remote file's own basename — `cp -a` preserves it,
-        // and callers may pass a different local `fileName` (e.g. "App.apk"
-        // for a remote base.apk).
+        // Stage under the remote file's own basename; dereference a top-level
+        // symlink via `readlink -f` so root-only symlink targets pull cleanly.
         let stagedName = (remotePath as NSString).lastPathComponent
+        let stagedPath = stage + "/" + stagedName
         do {
-            try await runOrThrow("mkdir -p \(q(stage)) && cp -a \(q(remotePath)) \(q(stage + "/")) && chmod -R a+rX \(q(stage))",
-                                 serial: serial, su: true, timeout: 3600, lane: .bulk)
-            let staged = try await run(["-s", serial, "pull", stage + "/" + stagedName, target], timeout: 3600)
+            let stageCmd = """
+            mkdir -p \(q(stage)) && \
+            __src=$(readlink -f \(q(remotePath)) 2>/dev/null || printf '%s' \(q(remotePath))) && \
+            cp -a "$__src" \(q(stagedPath)) && \
+            chmod -R a+rX \(q(stage))
+            """
+            try await runOrThrow(stageCmd, serial: serial, su: true, timeout: 3600, lane: .bulk)
+            let staged = try await run(["-s", serial, "pull", stagedPath, target], timeout: 3600)
             guard staged.ok else { throw AdbError(message: "Pull failed: \(staged.combinedError)") }
         } catch {
-            _ = try? await shell("rm -rf \(q(stage))", serial: serial, su: true, lane: .bulk)
+            cleanupRemoteStage(stage, serial: serial)
             throw error
         }
-        _ = try? await shell("rm -rf \(q(stage))", serial: serial, su: true, lane: .bulk)
+        cleanupRemoteStage(stage, serial: serial)
     }
 
     /// Push a local file/folder to `remoteDir/destName`. If adbd can't write
-    /// there (su-only root), push to /data/local/tmp and `su mv` into place.
+    /// there (su-only root), push to /data/local/tmp and `su mv` (falling back
+    /// to cross-filesystem `cp -a && rm -rf`) into place.
     func push(localURL: URL, toRemoteDir remoteDir: String, destName: String? = nil,
               serial: String, suAvailable: Bool) async throws {
         let name = destName ?? localURL.lastPathComponent
@@ -949,43 +1153,231 @@ final class AdbClient: Sendable {
         do {
             let staged = try await run(["-s", serial, "push", localURL.path, stage], timeout: 3600)
             guard staged.ok else { throw AdbError(message: "Push failed: \(staged.combinedError)") }
-            try await runOrThrow("mv \(q(stage)) \(q(dest))", serial: serial, su: true, timeout: 600, lane: .bulk)
+            let moveCmd = "mv \(q(stage)) \(q(dest)) 2>/dev/null || (cp -a \(q(stage)) \(q(dest)) && rm -rf \(q(stage)))"
+            try await runOrThrow(moveCmd, serial: serial, su: true, timeout: 600, lane: .bulk)
         } catch {
-            _ = try? await shell("rm -rf \(q(stage))", serial: serial, su: true, lane: .bulk)
+            cleanupRemoteStage(stage, serial: serial)
             throw error
         }
     }
 }
 
-/// Tiny thread-safe boolean for the timeout race.
-private final class LockedFlag: @unchecked Sendable {
+/// Synchronized state machine for a single non-blocking `Process` run.
+/// Guarantees the continuation is resumed exactly once, cancels the timeout
+/// work item promptly on exit, and escalates SIGTERM -> SIGKILL on hang.
+private final class ProcessRunState: @unchecked Sendable {
     private let lock = NSLock()
-    private var flag = false
-    var value: Bool { lock.lock(); defer { lock.unlock() }; return flag }
-    func set() { lock.lock(); flag = true; lock.unlock() }
-}
-
-/// Bridges Task cancellation to Process termination.
-private final class ProcessBox: @unchecked Sendable {
-    private let lock = NSLock()
+    private var continuation: CheckedContinuation<AdbClient.RawResult, Error>?
     private var process: Process?
+    private var outHandle: FileHandle?
+    private var errHandle: FileHandle?
+    private var timeoutWork: DispatchWorkItem?
+    private var drainWork: DispatchWorkItem?
+
+    private var stdoutData = Data()
+    private var stderrData = Data()
+    private var stdoutDone = false
+    private var stderrDone = false
+    private var terminated = false
+    private var exitCode: Int32 = -1
     private var cancelled = false
+    private var resumed = false
 
-    var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return cancelled }
-
-    func attach(_ p: Process) {
+    func begin(continuation: CheckedContinuation<AdbClient.RawResult, Error>) -> Bool {
         lock.lock()
-        process = p
-        let wasCancelled = cancelled
+        defer { lock.unlock() }
+        if cancelled {
+            resumed = true
+            return false
+        }
+        self.continuation = continuation
+        return true
+    }
+
+    func attach(process: Process, outHandle: FileHandle, errHandle: FileHandle, timeoutWork: DispatchWorkItem) -> Bool {
+        lock.lock()
+        self.process = process
+        self.outHandle = outHandle
+        self.errHandle = errHandle
+        self.timeoutWork = timeoutWork
+        let alreadyCancelled = cancelled
         lock.unlock()
-        if wasCancelled { p.terminate() }
+
+        if alreadyCancelled {
+            terminateAndFinish(error: CancellationError())
+            return false
+        }
+        return true
+    }
+
+    func failLaunch(message: String) {
+        let cont: CheckedContinuation<AdbClient.RawResult, Error>?
+        lock.lock()
+        guard !resumed else { lock.unlock(); return }
+        resumed = true
+        cont = continuation
+        continuation = nil
+        timeoutWork?.cancel()
+        timeoutWork = nil
+        lock.unlock()
+        cont?.resume(throwing: AdbError(message: message))
+    }
+
+    func appendStdout(_ data: Data) {
+        lock.lock()
+        stdoutData.append(data)
+        lock.unlock()
+    }
+
+    func appendStderr(_ data: Data) {
+        lock.lock()
+        stderrData.append(data)
+        lock.unlock()
+    }
+
+    func finishStdout() {
+        lock.lock()
+        stdoutDone = true
+        let completion = readyCompletionLocked()
+        lock.unlock()
+        completion?()
+    }
+
+    func finishStderr() {
+        lock.lock()
+        stderrDone = true
+        let completion = readyCompletionLocked()
+        lock.unlock()
+        completion?()
+    }
+
+    func markTerminated(status: Int32) {
+        lock.lock()
+        terminated = true
+        exitCode = status
+        timeoutWork?.cancel()
+        timeoutWork = nil
+        if let completion = readyCompletionLocked() {
+            lock.unlock()
+            completion()
+            return
+        }
+        // Safety net: if a detached child process (e.g. adb fork-server) kept
+        // a pipe FD open after our direct child exited, don't hang forever.
+        if !resumed && drainWork == nil {
+            let work = DispatchWorkItem { [weak self] in
+                self?.forceFinishAfterExit()
+            }
+            drainWork = work
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2.0, execute: work)
+        }
+        lock.unlock()
     }
 
     func cancel() {
         lock.lock()
         cancelled = true
-        let p = process
+        let hasProcess = process != nil
+        let earlyCont: CheckedContinuation<AdbClient.RawResult, Error>?
+        if !hasProcess && !resumed {
+            resumed = true
+            earlyCont = continuation
+            continuation = nil
+        } else {
+            earlyCont = nil
+        }
         lock.unlock()
-        if let p, p.isRunning { p.terminate() }
+
+        if let earlyCont {
+            earlyCont.resume(throwing: CancellationError())
+        } else if hasProcess {
+            terminateAndFinish(error: CancellationError())
+        }
+    }
+
+    func timeout(message: String) {
+        terminateAndFinish(error: AdbError(message: message))
+    }
+
+    private func forceFinishAfterExit() {
+        let cont: CheckedContinuation<AdbClient.RawResult, Error>?
+        let result: AdbClient.RawResult
+        let outH: FileHandle?
+        let errH: FileHandle?
+        lock.lock()
+        guard !resumed else { lock.unlock(); return }
+        resumed = true
+        cont = continuation
+        continuation = nil
+        outH = outHandle
+        errH = errHandle
+        outHandle = nil
+        errHandle = nil
+        drainWork = nil
+        result = AdbClient.RawResult(stdout: stdoutData, stderr: stderrData, exitCode: exitCode)
+        lock.unlock()
+
+        outH?.readabilityHandler = nil
+        errH?.readabilityHandler = nil
+        try? outH?.close()
+        try? errH?.close()
+        cont?.resume(returning: result)
+    }
+
+    private func terminateAndFinish(error: Error) {
+        let cont: CheckedContinuation<AdbClient.RawResult, Error>?
+        let proc: Process?
+        let outH: FileHandle?
+        let errH: FileHandle?
+        lock.lock()
+        if !resumed {
+            resumed = true
+            cont = continuation
+            continuation = nil
+        } else {
+            cont = nil
+        }
+        proc = process
+        process = nil
+        outH = outHandle
+        errH = errHandle
+        outHandle = nil
+        errHandle = nil
+        timeoutWork?.cancel()
+        timeoutWork = nil
+        drainWork?.cancel()
+        drainWork = nil
+        lock.unlock()
+
+        outH?.readabilityHandler = nil
+        errH?.readabilityHandler = nil
+        try? outH?.close()
+        try? errH?.close()
+
+        if let proc, proc.isRunning {
+            let pid = proc.processIdentifier
+            proc.terminate()
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.5) {
+                if proc.isRunning, pid > 0 {
+                    Darwin.kill(pid, SIGKILL)
+                }
+            }
+        }
+        cont?.resume(throwing: error)
+    }
+
+    private func readyCompletionLocked() -> (() -> Void)? {
+        guard !resumed, terminated, stdoutDone, stderrDone else { return nil }
+        resumed = true
+        let cont = continuation
+        continuation = nil
+        timeoutWork?.cancel()
+        timeoutWork = nil
+        drainWork?.cancel()
+        drainWork = nil
+        outHandle = nil
+        errHandle = nil
+        let result = AdbClient.RawResult(stdout: stdoutData, stderr: stderrData, exitCode: exitCode)
+        return { cont?.resume(returning: result) }
     }
 }

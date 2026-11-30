@@ -5,10 +5,13 @@ struct SettingsView: View {
     @AppStorage("adbPath") private var adbPath = ""
     @AppStorage("defaultPath") private var defaultPath = "/sdcard"
 
+    private let quickPaths = ["/sdcard", "/sdcard/Download", "/sdcard/DCIM", "/"]
+
     var body: some View {
+        let resolved = AdbClient.resolveAdbPath()
         Form {
             Section {
-                HStack {
+                HStack(spacing: 8) {
                     TextField("adb binary", text: $adbPath, prompt: Text("Auto-detect"))
                         .font(.system(.body, design: .monospaced))
                         .onSubmit {
@@ -17,27 +20,64 @@ struct SettingsView: View {
                         }
                     Button("Choose…") { chooseAdb() }
                 }
-                LabeledContent("Detected") {
-                    Text(AdbClient.resolveAdbPath() ?? "not found")
-                        .font(.system(.callout, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
+
+                LabeledContent("Status") {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(resolved != nil ? Color.green : Color.orange)
+                            .frame(width: 7, height: 7)
+                        Text(resolved ?? "Not found")
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(resolved != nil ? Color.secondary : Color.orange)
+                            .textSelection(.enabled)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
                 }
-                Button("Reconnect") { model.start() }
+
+                HStack {
+                    Spacer()
+                    Button {
+                        model.start()
+                    } label: {
+                        Label("Reconnect ADB", systemImage: "arrow.clockwise")
+                    }
+                }
             } header: {
-                Text("adb")
+                Label("Android Debug Bridge", systemImage: "terminal")
             } footer: {
-                Text("Leave blank to auto-detect from $ANDROID_HOME, ~/Library/Android/sdk, or Homebrew.")
+                Text("Leave blank to auto-detect from $ANDROID_HOME, $ANDROID_SDK_ROOT, ~/Library/Android/sdk, or Homebrew.")
             }
 
-            Section("Browsing") {
+            Section {
                 TextField("Start folder", text: $defaultPath)
                     .font(.system(.body, design: .monospaced))
+
+                HStack(spacing: 6) {
+                    Text("Presets:")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    ForEach(quickPaths, id: \.self) { path in
+                        Button(path) { defaultPath = path }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                    }
+                }
+
+                Picker("List & gallery density", selection: $model.density) {
+                    ForEach(Density.allCases, id: \.self) { d in
+                        Text(d.label).tag(d)
+                    }
+                }
+                .pickerStyle(.segmented)
+            } header: {
+                Label("Browsing & Appearance", systemImage: "macwindow")
             }
         }
         .formStyle(.grouped)
-        .frame(width: 480)
+        .frame(width: 510)
         .padding(.bottom, 8)
+        .tint(model.accent)
     }
 
     private func chooseAdb() {

@@ -17,9 +17,14 @@ struct DeviceStatus: Equatable {
         return ByteCountFormatter.string(fromByteCount: f, countStyle: .file) + " free"
     }
 
+    var totalText: String? {
+        guard let t = totalBytes, t > 0 else { return nil }
+        return ByteCountFormatter.string(fromByteCount: t, countStyle: .file)
+    }
+
     var usedFraction: Double? {
         guard let f = freeBytes, let t = totalBytes, t > 0 else { return nil }
-        return 1 - Double(f) / Double(t)
+        return min(1, max(0, 1 - Double(f) / Double(t)))
     }
 
     var batteryIcon: String {
@@ -44,13 +49,17 @@ struct DeviceTheme: Equatable {
 
     static func from(hex: String?) -> DeviceTheme? {
         guard let hex, let seed = Color(androidHex: hex) else { return nil }
+        // Clamp brightness/saturation slightly so dark or neon wallpapers still
+        // produce a refined, readable macOS accent tint.
+        let balanced = seed.clamped(minSaturation: 0.28, maxSaturation: 0.88,
+                                    minBrightness: 0.48, maxBrightness: 0.90)
         return DeviceTheme(
-            accent: seed.adjusted(saturation: 1.1, brightness: 0.92),
+            accent: balanced,
             stops: [
-                seed.adjusted(saturation: 1.2, brightness: 0.4),
-                seed.adjusted(saturation: 1.1, brightness: 0.7),
-                seed,
-                seed.adjusted(saturation: 0.45, brightness: 1.35),
+                balanced.adjusted(saturation: 1.15, brightness: 0.48),
+                balanced.adjusted(saturation: 1.05, brightness: 0.74),
+                balanced,
+                balanced.adjusted(saturation: 0.42, brightness: 1.28),
             ]
         )
     }
@@ -85,6 +94,19 @@ extension Color {
                      saturation: max(0, min(1, s * satScale)),
                      brightness: max(0, min(1, b * brightScale)),
                      opacity: a)
+    }
+
+    func clamped(minSaturation: CGFloat, maxSaturation: CGFloat,
+                 minBrightness: CGFloat, maxBrightness: CGFloat) -> Color {
+        guard let ns = NSColor(self).usingColorSpace(.deviceRGB) else { return self }
+        var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        ns.getHue(&h, saturation: &s, brightness: &b, alpha: &a)
+        return Color(
+            hue: h,
+            saturation: min(maxSaturation, max(minSaturation, s)),
+            brightness: min(maxBrightness, max(minBrightness, b)),
+            opacity: a
+        )
     }
 }
 

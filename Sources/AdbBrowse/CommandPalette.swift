@@ -15,6 +15,7 @@ struct CommandPaletteView: View {
 
     @State private var query = ""
     @State private var selectedIndex = 0
+    @State private var hoveredIndex: Int?
     @State private var searchResults: [String]?
     @State private var isSearching = false
     @FocusState private var fieldFocused: Bool
@@ -22,10 +23,11 @@ struct CommandPaletteView: View {
     var body: some View {
         let items = buildItems()
         VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                Image(systemName: "sparkle.magnifyingglass")
+            HStack(spacing: 12) {
+                Image(systemName: searchResults != nil ? "doc.text.magnifyingglass" : "sparkle.magnifyingglass")
+                    .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(model.accent)
-                TextField("Go to folder, find files, run a command…", text: $query)
+                TextField("Go to folder, find files, or run a command…", text: $query)
                     .textFieldStyle(.plain)
                     .font(.title3)
                     .focused($fieldFocused)
@@ -39,64 +41,117 @@ struct CommandPaletteView: View {
                         return .handled
                     }
                     .onExitCommand { close() }
+
                 if isSearching {
                     ProgressView().controlSize(.small)
+                } else if !query.isEmpty {
+                    Button {
+                        query = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
                 }
+                KeycapHint(text: "ESC")
             }
-            .padding(14)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 14)
 
             Divider()
 
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(spacing: 1) {
+                    LazyVStack(spacing: 2) {
                         ForEach(Array(items.enumerated()), id: \.element.id) { i, item in
-                            row(item, isSelected: i == selectedIndex)
+                            row(item, isSelected: i == selectedIndex, isHovered: hoveredIndex == i)
                                 .id(i)
+                                .onHover { over in
+                                    hoveredIndex = over ? i : (hoveredIndex == i ? nil : hoveredIndex)
+                                }
                                 .onTapGesture { activate(items, at: i) }
                         }
                         if items.isEmpty {
-                            Text("No matches")
-                                .foregroundStyle(.tertiary)
-                                .padding(.vertical, 16)
+                            VStack(spacing: 6) {
+                                Image(systemName: "magnifyingglass")
+                                    .font(.title2)
+                                    .foregroundStyle(.tertiary)
+                                Text("No matches")
+                                    .font(.callout)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 32)
                         }
                     }
-                    .padding(6)
+                    .padding(8)
                 }
                 .frame(maxHeight: 380)
                 .onChange(of: selectedIndex) { _, new in
                     proxy.scrollTo(new, anchor: nil)
                 }
             }
+
+            Divider()
+
+            HStack(spacing: 14) {
+                HStack(spacing: 5) {
+                    KeycapHint(text: "↑↓")
+                    Text("Navigate")
+                }
+                HStack(spacing: 5) {
+                    KeycapHint(text: "↩")
+                    Text("Open")
+                }
+                if query.isEmpty {
+                    HStack(spacing: 5) {
+                        KeycapHint(text: "/")
+                        Text("Jump to path")
+                    }
+                }
+                Spacer()
+                Text("\(items.count) results")
+                    .monospacedDigit()
+            }
+            .font(.caption2)
+            .foregroundStyle(.tertiary)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(Color.primary.opacity(0.025))
         }
-        .frame(width: 580)
+        .frame(width: 600)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: DS.cornerXL, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: DS.cornerXL, style: .continuous)
-            .strokeBorder(.quaternary, lineWidth: 1))
-        .shadow(color: .black.opacity(0.28), radius: 32, y: 12)
+        .overlay(
+            RoundedRectangle(cornerRadius: DS.cornerXL, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(0.32), radius: 36, y: 14)
         .onAppear { fieldFocused = true }
         .onChange(of: query) {
             selectedIndex = 0
+            hoveredIndex = nil
             searchResults = nil
         }
     }
 
-    private func row(_ item: PaletteItem, isSelected: Bool) -> some View {
-        HStack(spacing: 10) {
+    private func row(_ item: PaletteItem, isSelected: Bool, isHovered: Bool) -> some View {
+        HStack(spacing: 11) {
             Image(systemName: item.icon)
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(isSelected ? model.accent : .secondary)
-                .frame(width: 26, height: 26)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(isSelected ? model.accent : Color.secondary)
+                .frame(width: 28, height: 28)
                 .background(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(isSelected ? model.accent.opacity(DS.tonal) : Color.secondary.opacity(0.08))
+                        .fill(isSelected ? model.accent.opacity(DS.tonalStrong) : Color.primary.opacity(0.06))
                 )
-            VStack(alignment: .leading, spacing: 1) {
-                Text(item.title).lineLimit(1)
+            VStack(alignment: .leading, spacing: 1.5) {
+                Text(item.title)
+                    .font(.callout.weight(isSelected ? .semibold : .regular))
+                    .lineLimit(1)
                 if let subtitle = item.subtitle {
                     Text(subtitle)
                         .font(.caption)
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
@@ -106,13 +161,21 @@ struct CommandPaletteView: View {
                 KeycapHint(text: hint)
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 5)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
         .background(
             RoundedRectangle(cornerRadius: DS.corner, style: .continuous)
-                .fill(isSelected ? model.accent.opacity(DS.tonal) : Color.clear)
+                .fill(
+                    isSelected
+                        ? model.accent.opacity(DS.tonal)
+                        : isHovered ? Color.primary.opacity(0.05) : Color.clear
+                )
         )
-        .contentShape(Rectangle())
+        .overlay(
+            RoundedRectangle(cornerRadius: DS.corner, style: .continuous)
+                .strokeBorder(isSelected ? model.accent.opacity(0.28) : Color.clear, lineWidth: 0.75)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: DS.corner, style: .continuous))
     }
 
     // MARK: - Item construction
@@ -148,24 +211,27 @@ struct CommandPaletteView: View {
             PaletteItem(id: "act:download", icon: "square.and.arrow.down", title: "Download Selection to Mac…") {
                 close(); model.download(model.selectedFiles)
             },
-            PaletteItem(id: "act:hidden", icon: "eye", title: "Toggle Hidden Files") {
+            PaletteItem(id: "act:hidden", icon: "eye", title: "Toggle Hidden Files", hint: "⇧⌘.") {
                 model.showHidden.toggle(); close()
             },
-            PaletteItem(id: "act:reload", icon: "arrow.clockwise", title: "Reload") {
+            PaletteItem(id: "act:reload", icon: "arrow.clockwise", title: "Reload", hint: "⌘R") {
                 model.reload(); close()
             },
             PaletteItem(id: "act:bookmark", icon: "star", title: "Bookmark This Folder") {
                 model.addBookmarkForCurrentPath(); close()
             },
-            PaletteItem(id: "act:diagnostics", icon: "stethoscope", title: "Connection Diagnostics…") {
+            PaletteItem(id: "act:wifi", icon: "wifi", title: "Connect over Wi-Fi…", hint: "⇧⌘W") {
+                model.isWifiWizardVisible = true; close()
+            },
+            PaletteItem(id: "act:diagnostics", icon: "stethoscope", title: "Connection Diagnostics…", hint: "⇧⌘D") {
                 model.showDiagnostics(); close()
             },
-            PaletteItem(id: "act:logcat", icon: "doc.text.magnifyingglass", title: "Logcat…") {
+            PaletteItem(id: "act:logcat", icon: "doc.text.magnifyingglass", title: "Logcat…", hint: "⇧⌘L") {
                 model.isLogcatVisible = true
                 if !model.isLogcatRunning { model.startLogcat() }
                 close()
             },
-            PaletteItem(id: "act:apkmanager", icon: "shippingbox", title: "APK Manager…") {
+            PaletteItem(id: "act:apkmanager", icon: "shippingbox", title: "APK Manager…", hint: "⇧⌘P") {
                 model.isApkManagerVisible = true
                 if model.packages.isEmpty { model.loadPackages() }
                 close()
@@ -226,7 +292,7 @@ struct CommandPaletteView: View {
             out.append(PaletteItem(
                 id: "act:search", icon: "magnifyingglass",
                 title: "Search device for “\(query)”",
-                subtitle: "find, under \(model.currentPath)", hint: "↩"
+                subtitle: "find under \(model.currentPath)", hint: "↩"
             ) { runDeviceSearch() })
         }
         return out

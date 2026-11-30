@@ -53,7 +53,7 @@ enum SunburstLayout {
         guard tree.bytes > 0 else { return [] }
         var result: [SunArc] = []
         // Analogous hues around the phone's accent, cycled per top-level wedge.
-        let offsets: [Double] = [0, 0.055, -0.055, 0.11, -0.11, 0.165, -0.165, 0.22]
+        let offsets: [Double] = [0, 0.06, -0.06, 0.12, -0.12, 0.18, -0.18, 0.24]
 
         func recurse(_ node: UsageNode, depth: Int, start: Double, span: Double, hue: Double) {
             guard depth < maxDepth, node.bytes > 0 else { return }
@@ -92,21 +92,26 @@ struct SunburstView: View {
     var body: some View {
         Group {
             if let tree = model.usageTree {
-                chart(tree)
+                chartWorkspace(tree)
             } else if model.isMeasuring {
-                VStack(spacing: 12) {
-                    ProgressView()
-                    Text("Measuring \(model.currentPath)…")
-                        .foregroundStyle(.secondary)
+                EmptyStateView(
+                    icon: "chart.pie",
+                    title: "Scanning Storage",
+                    message: "Calculating folder sizes in \(model.currentPath)…",
+                    tint: model.accent
+                ) {
+                    ProgressView().controlSize(.regular)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                ContentUnavailableView {
-                    Label("No Usage Data", systemImage: "chart.pie")
-                } actions: {
-                    Button("Measure") { model.loadUsage(force: true) }
+                EmptyStateView(
+                    icon: "chart.pie",
+                    title: "No Usage Data",
+                    message: "Measure this folder to inspect what is taking up space on your device.",
+                    tint: model.accent
+                ) {
+                    Button("Measure Folder") { model.loadUsage(force: true) }
+                        .buttonStyle(.borderedProminent)
                 }
-                .frame(maxHeight: .infinity)
             }
         }
         .task(id: model.currentPath) {
@@ -120,9 +125,41 @@ struct SunburstView: View {
         }
     }
 
-    private func chart(_ tree: UsageNode) -> some View {
+    private func chartWorkspace(_ tree: UsageNode) -> some View {
         let arcs = SunburstLayout.arcs(tree: tree, accentHue: accentHue)
-        return GeometryReader { geo in
+        let topArcs = arcs.filter { $0.depth == 1 }
+        return GeometryReader { outerGeo in
+            let showSidebar = outerGeo.size.width >= 660 && !topArcs.isEmpty
+            HStack(spacing: 0) {
+                sunburstCanvas(tree: tree, arcs: arcs)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .padding(16)
+                    .overlay(alignment: .topTrailing) {
+                        Button {
+                            model.loadUsage(force: true)
+                        } label: {
+                            Label("Measure Again", systemImage: "arrow.clockwise")
+                                .font(.caption.weight(.medium))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(.regularMaterial, in: Capsule(style: .continuous))
+                                .overlay(Capsule(style: .continuous).strokeBorder(DS.hairline, lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                        .padding(14)
+                    }
+
+                if showSidebar {
+                    Divider()
+                    breakdownList(tree: tree, topArcs: topArcs)
+                        .frame(width: 268)
+                }
+            }
+        }
+    }
+
+    private func sunburstCanvas(tree: UsageNode, arcs: [SunArc]) -> some View {
+        GeometryReader { geo in
             let geom = Geom(size: geo.size)
             ZStack {
                 TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !isRevealing)) { timeline in
@@ -130,8 +167,7 @@ struct SunburstView: View {
                         draw(arcs, in: &ctx, geom: Geom(size: size), reveal: reveal(at: timeline.date))
                     }
                 }
-                centerLabel(tree, arcs: arcs)
-                    .frame(width: geom.holeRadius * 1.9, height: geom.holeRadius * 1.9)
+                centerLabel(tree, arcs: arcs, holeRadius: geom.holeRadius)
                     .position(geom.center)
             }
             .contentShape(Rectangle())
@@ -151,38 +187,113 @@ struct SunburstView: View {
                 }
             }
         }
-        .padding(12)
-        .overlay(alignment: .topTrailing) {
-            Button {
-                model.loadUsage(force: true)
-            } label: {
-                Label("Measure Again", systemImage: "arrow.clockwise")
-                    .font(.caption)
-            }
-            .padding(10)
-        }
     }
 
-    private func centerLabel(_ tree: UsageNode, arcs: [SunArc]) -> some View {
-        let hovered = hoveredPath.flatMap { p in arcs.first(where: { $0.path == p }) }
-        return VStack(spacing: 2) {
-            Text(hovered?.name ?? ((model.currentPath as NSString).lastPathComponent.isEmpty
-                                   ? "/" : (model.currentPath as NSString).lastPathComponent))
-                .font(.headline)
-                .lineLimit(2)
-                .multilineTextAlignment(.center)
-            Text(ByteCountFormatter.string(fromByteCount: hovered?.bytes ?? tree.bytes, countStyle: .file))
-                .font(.callout)
-                .foregroundStyle(.secondary)
-            if let hovered {
-                Text("\(Int((hovered.fraction * 100).rounded()))%")
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
-            } else if model.canGoUp {
-                Text("click to go up")
-                    .font(.caption2)
-                    .foregroundStyle(.quaternary)
+    private func breakdownList(tree: UsageNode, topArcs: [SunArc]) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Largest Items")
+                        .font(.subheadline.weight(.semibold))
+                    Text("\(topArcs.count) items · \(ByteCountFormatter.string(fromByteCount: tree.bytes, countStyle: .file))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
+                Spacer()
             }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+
+            Divider()
+
+            ScrollView {
+                LazyVStack(spacing: 4) {
+                    ForEach(topArcs, id: \.path) { arc in
+                        let isHovered = hoveredPath == arc.path
+                        let swatch = Color(hue: arc.hue, saturation: 0.65, brightness: 0.88)
+                        Button {
+                            model.openFromSunburst(arc.path)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 5) {
+                                HStack(spacing: 8) {
+                                    Circle()
+                                        .fill(swatch)
+                                        .frame(width: 9, height: 9)
+                                    Text(arc.name)
+                                        .font(.callout.weight(isHovered ? .semibold : .medium))
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    Spacer(minLength: 4)
+                                    Text(ByteCountFormatter.string(fromByteCount: arc.bytes, countStyle: .file))
+                                        .font(.caption.weight(.medium))
+                                        .monospacedDigit()
+                                        .foregroundStyle(.secondary)
+                                }
+                                GeometryReader { barGeo in
+                                    ZStack(alignment: .leading) {
+                                        Capsule(style: .continuous)
+                                            .fill(Color.primary.opacity(0.06))
+                                        Capsule(style: .continuous)
+                                            .fill(swatch.opacity(isHovered ? 0.95 : 0.72))
+                                            .frame(width: max(4, barGeo.size.width * min(1, arc.fraction)))
+                                    }
+                                }
+                                .frame(height: 4)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .background(
+                                RoundedRectangle(cornerRadius: DS.corner, style: .continuous)
+                                    .fill(isHovered ? swatch.opacity(0.14) : Color.clear)
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: DS.corner, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .onHover { hovering in
+                            hoveredPath = hovering ? arc.path : (hoveredPath == arc.path ? nil : hoveredPath)
+                        }
+                    }
+                }
+                .padding(10)
+            }
+        }
+        .background(Color(nsColor: .controlBackgroundColor).opacity(0.35))
+    }
+
+    private func centerLabel(_ tree: UsageNode, arcs: [SunArc], holeRadius: CGFloat) -> some View {
+        let hovered = hoveredPath.flatMap { p in arcs.first(where: { $0.path == p }) }
+        let diameter = max(84, holeRadius * 1.88)
+        return ZStack {
+            Circle()
+                .fill(.regularMaterial)
+                .overlay(Circle().strokeBorder(DS.hairline, lineWidth: 1))
+                .shadow(color: .black.opacity(0.08), radius: 10, y: 2)
+                .frame(width: diameter, height: diameter)
+
+            VStack(spacing: 3) {
+                Text(hovered?.name ?? ((model.currentPath as NSString).lastPathComponent.isEmpty
+                                       ? "/" : (model.currentPath as NSString).lastPathComponent))
+                    .font(.headline)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.center)
+                Text(ByteCountFormatter.string(fromByteCount: hovered?.bytes ?? tree.bytes, countStyle: .file))
+                    .font(.callout.weight(.semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(hovered != nil ? model.accent : Color.secondary)
+                if let hovered {
+                    Text("\(Int((hovered.fraction * 100).rounded()))% of folder")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                } else if model.canGoUp {
+                    Label("Go up", systemImage: "arrow.up")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            .padding(10)
+            .frame(width: diameter)
         }
         .allowsHitTesting(false)
     }
@@ -196,21 +307,23 @@ struct SunburstView: View {
 
         init(size: CGSize) {
             center = CGPoint(x: size.width / 2, y: size.height / 2)
-            let outer = max(40, min(size.width, size.height) / 2 - 10)
-            holeRadius = outer * 0.27
+            let outer = max(48, min(size.width, size.height) / 2 - 14)
+            holeRadius = outer * 0.30
             band = (outer - holeRadius) / CGFloat(SunburstLayout.maxDepth)
         }
     }
 
     private func draw(_ arcs: [SunArc], in ctx: inout GraphicsContext, geom: Geom, reveal: Double) {
         let sweepEnd = -Double.pi / 2 + 2 * .pi * reveal
+        let hasHover = hoveredPath != nil
         for arc in arcs {
             guard arc.start < sweepEnd else { continue }
             let end = min(arc.end, sweepEnd)
             let isHovered = arc.path == hoveredPath
-            let rIn = geom.holeRadius + geom.band * CGFloat(arc.depth - 1) + 1
-            var rOut = geom.holeRadius + geom.band * CGFloat(arc.depth) - 1.5
-            if isHovered { rOut += 4 }
+            let isRelated = hoveredPath.map { arc.path.hasPrefix($0 + "/") || $0.hasPrefix(arc.path + "/") } ?? false
+            let rIn = geom.holeRadius + geom.band * CGFloat(arc.depth - 1) + 1.5
+            var rOut = geom.holeRadius + geom.band * CGFloat(arc.depth) - 2
+            if isHovered { rOut += 5 }
 
             var path = Path()
             path.addArc(center: geom.center, radius: rOut,
@@ -219,9 +332,11 @@ struct SunburstView: View {
                         startAngle: .radians(end), endAngle: .radians(arc.start), clockwise: true)
             path.closeSubpath()
 
-            let brightness = 0.92 - 0.13 * Double(arc.depth - 1) + (isHovered ? 0.1 : 0)
-            let saturation = 0.62 - 0.07 * Double(arc.depth - 1)
-            ctx.fill(path, with: .color(Color(hue: arc.hue, saturation: saturation, brightness: brightness)))
+            let brightness = 0.90 - 0.11 * Double(arc.depth - 1) + (isHovered ? 0.08 : 0)
+            let saturation = 0.64 - 0.07 * Double(arc.depth - 1)
+            let opacity: Double = !hasHover || isHovered || isRelated ? 1.0 : 0.42
+            ctx.fill(path, with: .color(Color(hue: arc.hue, saturation: saturation, brightness: brightness).opacity(opacity)))
+            ctx.stroke(path, with: .color(Color(nsColor: .windowBackgroundColor).opacity(0.75)), lineWidth: 1)
         }
     }
 
@@ -246,15 +361,15 @@ struct SunburstView: View {
 
     private func reveal(at date: Date) -> Double {
         guard let start = revealStart else { return 1 }
-        let t = date.timeIntervalSince(start) / 0.9
-        return min(1, max(0, t * t * (3 - 2 * t) * 1.2))   // smoothstep, slightly hurried
+        let t = date.timeIntervalSince(start) / 0.85
+        return min(1, max(0, t * t * (3 - 2 * t) * 1.15))
     }
 
     private func startReveal() {
         revealStart = Date()
         isRevealing = true
         Task {
-            try? await Task.sleep(for: .seconds(1.1))
+            try? await Task.sleep(for: .seconds(1.05))
             isRevealing = false
         }
     }

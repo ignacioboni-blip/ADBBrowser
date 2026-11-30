@@ -15,6 +15,33 @@ struct DeviceInfo: Identifiable, Hashable {
 
     /// True for an `ip:port` or mDNS (`._adb-tls-…`) serial — i.e. not USB.
     var isWireless: Bool { serial.contains(":") || serial.contains("._") }
+    var isMdnsSerial: Bool { serial.contains("._") }
+    var isTcpSerial: Bool { !isMdnsSerial && EndpointAddress.parse(serial) != nil }
+
+    /// For mDNS serials like `adb-1A2B3C4D-xyz._adb-tls-connect._tcp`, extract
+    /// the mDNS service instance name (`adb-1A2B3C4D-xyz`).
+    var mdnsServiceName: String? {
+        guard let range = serial.range(of: "._") else { return nil }
+        let prefix = String(serial[..<range.lowerBound])
+        return prefix.isEmpty ? nil : prefix
+    }
+
+    /// Best-effort hardware serial: exact serial for USB, or the embedded
+    /// serial inside `adb-<hardwareSerial>-<random>._adb-tls-connect._tcp`.
+    var hardwareSerial: String? {
+        if !isWireless { return serial }
+        guard let instance = mdnsServiceName, instance.hasPrefix("adb-") else { return nil }
+        let rest = instance.dropFirst(4)
+        // Android formats instance as `adb-<serial>-<6-char-random>`; strip the last `-<suffix>`.
+        guard let lastDash = rest.lastIndex(of: "-"), lastDash > rest.startIndex else { return nil }
+        return String(rest[..<lastDash])
+    }
+
+    /// Host IP/hostname for TCP (`ip:port`) transports.
+    var tcpHost: String? {
+        guard isTcpSerial else { return nil }
+        return EndpointAddress.parse(serial)?.host
+    }
 
     var prettyModel: String { model.replacingOccurrences(of: "_", with: " ") }
 
@@ -32,8 +59,8 @@ struct DeviceInfo: Identifiable, Hashable {
 
     var isUsable: Bool { state == "device" }
 
-    /// Identity shared by all transports of one physical phone. Empty when we
-    /// have no model info (e.g. unauthorized) so those are never merged.
+    /// Model identity shared by transports of the same phone model. Empty when
+    /// we have no model info (e.g. unauthorized) so those are never merged.
     var signature: String {
         model.isEmpty && deviceCodename.isEmpty ? "" : "\(model)|\(deviceCodename)|\(product)"
     }
@@ -42,27 +69,44 @@ struct DeviceInfo: Identifiable, Hashable {
     /// collapsing duplicates into one chosen transport.
     var transportRank: Int {
         let serialRank: Int
-        if serial.contains("._") { serialRank = 1 }       // adb-…._adb-tls-connect._tcp
-        else if serial.contains(":") { serialRank = 2 }   // 192.168.1.180:41571
-        else { serialRank = 3 }                            // USB serial
+        if isMdnsSerial { serialRank = 1 }       // adb-…._adb-tls-connect._tcp
+        else if isWireless { serialRank = 2 }    // 192.168.1.180:41571 / [fe80::1]:41571
+        else { serialRank = 3 }                  // USB serial
         return (isUsable ? 10 : 0) + serialRank
     }
 
-    /// Collapse the multiple `adb devices` entries that refer to one phone
-    /// (USB + Wi-Fi + mDNS auto-connect) into a single chosen transport.
+    /// Collapse the multiple `adb devices` entries that refer to one physical
+    /// phone (USB + Wi-Fi + mDNS auto-connect) into a single chosen transport,
+    /// without ever collapsing two distinct USB phones or two distinct IP hosts.
     static func deduplicated(_ devices: [DeviceInfo]) -> [DeviceInfo] {
-        var bySignature: [String: DeviceInfo] = [:]
         var result: [DeviceInfo] = []
-        for device in devices {
-            guard !device.signature.isEmpty else { result.append(device); continue }
-            if let existing = bySignature[device.signature] {
-                // Keep a usable transport, then the higher-priority serial.
-                if device.transportRank > existing.transportRank {
-                    if let idx = result.firstIndex(of: existing) { result[idx] = device }
-                    bySignature[device.signature] = device
+
+        func canMerge(_ a: DeviceInfo, _ b: DeviceInfo) -> Bool {
+            // 1. Exact same hardware serial (e.g. USB + mDNS for the same phone).
+            if let ha = a.hardwareSerial, let hb = b.hardwareSerial {
+                return ha == hb
+            }
+            // 2. Same TCP host (e.g. active port + stale offline port for the same phone).
+            if let hostA = a.tcpHost, let hostB = b.tcpHost {
+                return hostA == hostB
+            }
+            // 3. Two different USB devices or two different mDNS hardware serials
+            //    were already rejected by (1); two different IP hosts by (2).
+            //    Only merge a TCP entry with a USB/mDNS entry when they share
+            //    model+codename+product (the common USB+Wi-Fi or mDNS+ip:port pair).
+            guard !a.signature.isEmpty, a.signature == b.signature else { return false }
+            return a.isTcpSerial != b.isTcpSerial
+        }
+
+        // Process higher-ranked transports first so a single TCP entry doesn't
+        // greedily bridge two distinct USB devices of the same model.
+        let ordered = devices.sorted { $0.transportRank > $1.transportRank }
+        for device in ordered {
+            if let idx = result.firstIndex(where: { canMerge($0, device) }) {
+                if device.transportRank > result[idx].transportRank {
+                    result[idx] = device
                 }
             } else {
-                bySignature[device.signature] = device
                 result.append(device)
             }
         }
@@ -160,23 +204,37 @@ struct RemoteFile: Identifiable, Hashable {
     }
 }
 
-// MARK: - ls -lA parser (toybox / Android)
+// MARK: - ls -lA parser (toybox / BusyBox / Android)
 
 enum LsParser {
-    // perms nlink owner group (size | maj, min) date time name[ -> target]
-    private static let pattern =
+    // Toybox ISO format: perms nlink owner group (size | maj, min) YYYY-MM-DD HH:MM[:SS] name[ -> target]
+    private static let isoPattern =
         #"^([dlcbsp\-?][rwxsStT\-?]{9}[\.\+]?)\s+(\S+)\s+(\S+)\s+(\S+)\s+(?:(\d+)|\d+,\s*\d+|\?)\s+(\d{4}-\d{2}-\d{2}|\?)\s+(\d{2}:\d{2}(?::\d{2})?|\?)\s(.+)$"#
-    private static let regex = try! NSRegularExpression(pattern: pattern)
+    // BusyBox / BSD format: perms nlink owner group (size | maj, min) Mon DD (HH:MM | YYYY) name[ -> target]
+    private static let bsdPattern =
+        #"^([dlcbsp\-?][rwxsStT\-?]{9}[\.\+]?)\s+(\S+)\s+(\S+)\s+(\S+)\s+(?:(\d+)|\d+,\s*\d+|\?)\s+([A-Za-z]{3}\s+\d{1,2})\s+(\d{2}:\d{2}|\d{4})\s(.+)$"#
+    // Unreadable stat entries: e.g. "d????????? ? ? ? ? ? efs" or "-????????? ? ? ? ? ? my file"
+    private static let lenientPattern =
+        #"^([dlcbsp\-?][rwxsStT\-?]{9}[\.\+]?)(?:\s+\?)+(?:\s+(.+))$"#
+
+    private static let isoRegex = try! NSRegularExpression(pattern: isoPattern)
+    private static let bsdRegex = try! NSRegularExpression(pattern: bsdPattern)
+    private static let lenientRegex = try! NSRegularExpression(pattern: lenientPattern)
 
     static func parse(output: String, directory: String) -> [RemoteFile] {
         var files: [RemoteFile] = []
         for rawLine in output.split(separator: "\n", omittingEmptySubsequences: true) {
             let line = String(rawLine).trimmingCharacters(in: .init(charactersIn: "\r"))
-            if line.hasPrefix("total ") || line.isEmpty { continue }
+            if line.hasPrefix("total ") || line.hasPrefix("ls:") || line.isEmpty { continue }
 
             let range = NSRange(line.startIndex..., in: line)
-            guard let m = regex.firstMatch(in: line, range: range) else {
-                if let f = lenientParse(line: line, directory: directory) { files.append(f) }
+            let match = isoRegex.firstMatch(in: line, range: range)
+                ?? bsdRegex.firstMatch(in: line, range: range)
+
+            guard let m = match else {
+                if let f = lenientParse(line: line, range: range, directory: directory) {
+                    files.append(f)
+                }
                 continue
             }
 
@@ -211,18 +269,26 @@ enum LsParser {
         return files
     }
 
-    /// Entries stat couldn't read (e.g. "d????????? ? ? ? ? ? efs") still get listed.
-    private static func lenientParse(line: String, directory: String) -> RemoteFile? {
-        let tokens = line.split(separator: " ", omittingEmptySubsequences: true)
-        guard tokens.count >= 2, let permChar = tokens.first?.first,
-              "dlcbsp-?".contains(permChar) else { return nil }
-        let name = String(tokens.last!)
-        if name == "." || name == ".." { return nil }
+    /// Entries stat couldn't read (e.g. "d????????? ? ? ? ? ? efs") still get listed,
+    /// without ever mistaking `ls: ...: Permission denied` error lines for files.
+    private static func lenientParse(line: String, range: NSRange, directory: String) -> RemoteFile? {
+        guard let m = lenientRegex.firstMatch(in: line, range: range),
+              let permRange = Range(m.range(at: 1), in: line),
+              let nameRange = Range(m.range(at: 2), in: line) else { return nil }
+        let perms = String(line[permRange])
+        var name = String(line[nameRange])
+        let type = RemoteFileType(permissionChar: perms.first ?? "?")
+        var linkTarget: String? = nil
+        if type == .symlink, let arrow = name.range(of: " -> ") {
+            linkTarget = String(name[arrow.upperBound...])
+            name = String(name[..<arrow.lowerBound])
+        }
+        if name.isEmpty || name == "." || name == ".." { return nil }
         return RemoteFile(
             name: name, directory: directory,
-            type: RemoteFileType(permissionChar: permChar),
-            permissions: String(tokens[0]), owner: "?", group: "?",
-            size: nil, modified: "—", linkTarget: nil
+            type: type,
+            permissions: perms, owner: "?", group: "?",
+            size: nil, modified: "—", linkTarget: linkTarget
         )
     }
 }
@@ -232,12 +298,12 @@ enum LsParser {
 struct MdnsService: Identifiable, Hashable {
     let name: String
     let type: String        // _adb-tls-connect._tcp / _adb-tls-pairing._tcp
-    let endpoint: String     // host:port
+    let endpoint: String     // host:port (or [ipv6]:port)
 
-    var id: String { name + type + endpoint }
+    var id: String { name + "|" + type + "|" + endpoint }
     var isConnect: Bool { type.contains("connect") }
     var isPairing: Bool { type.contains("pairing") }
-    var host: String { endpoint.split(separator: ":").first.map(String.init) ?? endpoint }
+    var host: String { EndpointAddress.hostOnly(from: endpoint) }
 }
 
 struct QrPairing {
@@ -252,6 +318,7 @@ struct QrPairing {
 struct ConnectionDiagnostics: Equatable {
     var adbPath = ""
     var adbVersion = ""
+    var mdnsCheckOutput = ""
     var devicesOutput = ""
     var mdnsOutput = ""
     var knownWirelessEndpoints: [String] = []

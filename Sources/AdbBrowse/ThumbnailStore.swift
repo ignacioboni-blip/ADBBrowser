@@ -3,7 +3,7 @@ import CryptoKit
 import UniformTypeIdentifiers
 
 /// Generates and caches thumbnails for image files on the device.
-/// Originals are pulled to a temp dir (at most 3 at a time so browsing stays
+/// Originals are pulled to a temp dir (at most 2 at a time so browsing stays
 /// snappy), downsampled to 256 px, kept in an NSCache and persisted to
 /// ~/Library/Caches keyed by (path, size, mtime).
 @MainActor
@@ -13,9 +13,14 @@ final class ThumbnailStore {
     private nonisolated static let maxSourceBytes: Int64 = 25_000_000
     private nonisolated static let maxPixelSize = 256
 
+    private struct InflightEntry {
+        let task: Task<NSImage?, Never>
+        var waiters: Set<UUID>
+    }
+
     private let memory = NSCache<NSString, NSImage>()
-    private var inflight: [String: Task<NSImage?, Never>] = [:]
-    // 2 concurrent pulls: thumbnails shouldn't crowd the USB link while
+    private var inflight: [String: InflightEntry] = [:]
+    // 2 concurrent pulls: thumbnails shouldn't crowd the USB/Wi-Fi link while
     // the user is navigating.
     private let limiter = ConcurrencyLimiter(slots: 2)
     private let diskDir: URL
@@ -34,49 +39,82 @@ final class ThumbnailStore {
     }
 
     func thumbnail(for file: RemoteFile, client: AdbClient, serial: String, suAvailable: Bool) async -> NSImage? {
-        guard Self.canThumbnail(file) else { return nil }
+        guard Self.canThumbnail(file), !Task.isCancelled else { return nil }
         let key = Self.cacheKey(file)
         if let cached = memory.object(forKey: key as NSString) { return cached }
-        if let running = inflight[key] { return await running.value }
 
-        let diskURL = diskDir.appendingPathComponent(key + ".png")
-        let limiter = self.limiter
-        let task = Task<NSImage?, Never> {
-            // Decode the disk cache off the main actor — NSImage(contentsOf:)
-            // does file I/O + PNG decode, which janks scrolling if run here.
-            if let onDisk = await Task.detached(priority: .utility, operation: {
-                NSImage(contentsOf: diskURL)
-            }).value {
-                return onDisk
-            }
+        let waiterID = UUID()
+        let task: Task<NSImage?, Never>
+        if var existing = inflight[key] {
+            existing.waiters.insert(waiterID)
+            inflight[key] = existing
+            task = existing.task
+        } else {
+            let diskURL = diskDir.appendingPathComponent(key + ".png")
+            let limiter = self.limiter
+            let fresh = Task<NSImage?, Never> {
+                if Task.isCancelled { return nil }
+                // Decode the disk cache off the main actor — NSImage(contentsOf:)
+                // does file I/O + PNG decode, which janks scrolling if run here.
+                if let onDisk = await Task.detached(priority: .utility, operation: {
+                    NSImage(contentsOf: diskURL)
+                }).value {
+                    return onDisk
+                }
+                if Task.isCancelled { return nil }
 
-            guard await limiter.acquire() else { return nil }
-            let tmp = FileManager.default.temporaryDirectory
-                .appendingPathComponent("AdbBrowse/thumb-src", isDirectory: true)
-                .appendingPathComponent(UUID().uuidString, isDirectory: true)
-            try? FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
-            defer { try? FileManager.default.removeItem(at: tmp) }
+                guard await limiter.acquire() else { return nil }
+                let tmp = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("AdbBrowse/thumb-src", isDirectory: true)
+                    .appendingPathComponent(UUID().uuidString, isDirectory: true)
+                try? FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+                defer { try? FileManager.default.removeItem(at: tmp) }
 
-            do {
-                try await client.pull(remotePath: file.path, fileName: file.name,
-                                      toLocalDir: tmp, serial: serial, suAvailable: suAvailable)
-            } catch {
+                do {
+                    try await client.pull(remotePath: file.path, fileName: file.name,
+                                          toLocalDir: tmp, serial: serial, suAvailable: suAvailable)
+                } catch {
+                    await limiter.release()
+                    return nil
+                }
                 await limiter.release()
-                return nil
-            }
-            await limiter.release()
+                if Task.isCancelled { return nil }
 
-            let source = tmp.appendingPathComponent(file.name)
-            return await Task.detached(priority: .utility) {
-                Self.downsample(source: source, cacheTo: diskURL)
-            }.value
+                let source = tmp.appendingPathComponent(file.name)
+                return await Task.detached(priority: .utility) {
+                    Self.downsample(source: source, cacheTo: diskURL)
+                }.value
+            }
+            inflight[key] = InflightEntry(task: fresh, waiters: [waiterID])
+            task = fresh
         }
 
-        inflight[key] = task
-        let image = await task.value
-        inflight[key] = nil
+        // Propagate caller cancellation (e.g. cell scrolled off-screen) when no
+        // other view is still waiting on this thumbnail, so off-screen pulls
+        // drop out of the limiter immediately.
+        let image: NSImage? = await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.releaseWaiter(waiterID, for: key, cancellingIfEmpty: true)
+            }
+        }
+
+        releaseWaiter(waiterID, for: key, cancellingIfEmpty: false)
         if let image { memory.setObject(image, forKey: key as NSString) }
         return image
+    }
+
+    private func releaseWaiter(_ waiterID: UUID, for key: String, cancellingIfEmpty: Bool) {
+        guard var entry = inflight[key], entry.waiters.remove(waiterID) != nil else { return }
+        if entry.waiters.isEmpty {
+            inflight[key] = nil
+            if cancellingIfEmpty {
+                entry.task.cancel()
+            }
+        } else {
+            inflight[key] = entry
+        }
     }
 
     private static func cacheKey(_ file: RemoteFile) -> String {

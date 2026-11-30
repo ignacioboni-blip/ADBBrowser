@@ -1,8 +1,15 @@
 import Foundation
 
-/// A long-lived `adb shell` (optionally `exec su`) that runs many commands
-/// without re-spawning a process and re-doing the USB handshake each time.
-/// Commands are terminated with a unique marker line carrying the exit code.
+/// Transport-level failure of a persistent shell (pipe closed, process exited,
+/// failed to spawn). Distinct from command timeouts so callers know when a
+/// one-shot fallback is appropriate.
+struct ShellTransportError: Error {
+    let message: String
+}
+
+/// A long-lived `adb shell -T` (optionally `exec su`) that runs many commands
+/// without re-spawning a process and re-doing the USB/Wi-Fi handshake each time.
+/// Commands are framed by unique start and end markers carrying the exit code.
 actor DeviceShell {
     private let adbPath: String
     private let serial: String
@@ -10,6 +17,7 @@ actor DeviceShell {
 
     private var process: Process?
     private var stdin: FileHandle?
+    private var stdoutHandle: FileHandle?
     private var buffer = Data()
     private var streamEnded = false
     private var waiter: CheckedContinuation<Void, Never>?
@@ -20,6 +28,10 @@ actor DeviceShell {
         self.adbPath = adbPath
         self.serial = serial
         self.su = su
+    }
+
+    func close() {
+        reset()
     }
 
     func run(_ command: String, timeout: TimeInterval) async throws -> ShellResult {
@@ -41,66 +53,93 @@ actor DeviceShell {
         if process?.isRunning != true {
             try start()
         }
-        guard let stdin else { throw AdbError(message: "shell not running") }
+        guard let stdin else { throw ShellTransportError(message: "shell not running") }
 
-        let marker = "__ADBB_\(UInt64.random(in: 0..<UInt64.max))_"
-        // Trailing plain `echo` guarantees the marker starts on its own line
-        // even if the command's output lacks a final newline.
-        let script = "\(command)\n__r=$?\necho\necho \(marker)${__r}\n"
+        let nonce = UInt64.random(in: 0..<UInt64.max)
+        let startMarker = "__ADBB_S_\(nonce)_"
+        let endMarker = "__ADBB_E_\(nonce)_"
+        // Start marker strips any shell/su startup banner; trailing plain `echo`
+        // guarantees the end marker starts on its own line even when output lacks
+        // a trailing newline.
+        let script = "echo \(startMarker)\n\(command)\n__r=$?\necho\necho \(endMarker)${__r}\n"
         do {
             try stdin.write(contentsOf: Data(script.utf8))
         } catch {
             reset()
-            throw AdbError(message: "device shell went away")
+            throw ShellTransportError(message: "device shell went away")
         }
 
         let deadline = Date().addingTimeInterval(timeout)
-        let markerData = Data(marker.utf8)
-        while true {
-            if let result = parse(marker: markerData) {
-                return result
+        let startMarkerData = Data(startMarker.utf8)
+        let endMarkerData = Data(endMarker.utf8)
+
+        // One single deadline timer per command instead of one per chunk.
+        let deadlineTask = Task { [weak self] in
+            let remaining = max(0.05, deadline.timeIntervalSinceNow)
+            try? await Task.sleep(for: .seconds(remaining))
+            await self?.kickWaiter()
+        }
+        defer { deadlineTask.cancel() }
+
+        return try await withTaskCancellationHandler {
+            while true {
+                if Task.isCancelled {
+                    // Command is still executing on-device; tear down the shell
+                    // so its remaining output cannot corrupt the next command.
+                    reset()
+                    throw CancellationError()
+                }
+                if let result = parse(startMarker: startMarkerData, endMarker: endMarkerData) {
+                    return result
+                }
+                if streamEnded {
+                    reset()
+                    throw ShellTransportError(message: "device shell exited")
+                }
+                if Date() >= deadline {
+                    reset()
+                    throw AdbError(message: "shell command timed out: \(command.prefix(80))")
+                }
+                await waitForData()
             }
-            if streamEnded {
-                reset()
-                throw AdbError(message: "device shell exited")
-            }
-            if Date() >= deadline {
-                reset()
-                throw AdbError(message: "shell command timed out: \(command.prefix(80))")
-            }
-            await waitForData(until: deadline)
+        } onCancel: {
+            Task { await self.kickWaiter() }
         }
     }
 
-    /// Look for "<marker><exitcode>\n" in the buffer; on success consume it
-    /// and return everything before it (minus the newline our `echo` added).
-    /// `scanFrom` remembers how far we've already looked so multi-megabyte
-    /// outputs (du -a) aren't rescanned from the start on every chunk.
+    /// Look for "<endMarker><exitcode>\n" in the buffer; on success consume it
+    /// and return everything between `startMarker` and `endMarker` (minus the
+    /// newline our `echo` added). `scanFrom` remembers how far we've already
+    /// looked so multi-megabyte outputs (du -a) aren't rescanned from the start.
     private var scanFrom = 0
 
-    private func parse(marker: Data) -> ShellResult? {
+    private func parse(startMarker: Data, endMarker: Data) -> ShellResult? {
         let searchStart = min(max(buffer.startIndex, scanFrom), buffer.endIndex)
-        guard let markerRange = buffer.range(of: marker, in: searchStart..<buffer.endIndex) else {
-            // Back off marker-length bytes so a marker split across chunks is
-            // still found by the next scan.
-            scanFrom = max(buffer.startIndex, buffer.endIndex - marker.count + 1)
+        guard let endRange = buffer.range(of: endMarker, in: searchStart..<buffer.endIndex) else {
+            scanFrom = max(buffer.startIndex, buffer.endIndex - endMarker.count + 1)
             return nil
         }
-        scanFrom = markerRange.lowerBound   // hold position until the exit-code newline arrives
-        let afterMarker = buffer[markerRange.upperBound...]
+        scanFrom = endRange.lowerBound   // hold position until the exit-code newline arrives
+        let afterMarker = buffer[endRange.upperBound...]
         guard let newline = afterMarker.firstIndex(of: UInt8(ascii: "\n")) else { return nil }
 
         let code = Int32(String(data: afterMarker[..<newline], encoding: .utf8)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? "") ?? -1
 
-        var output = buffer[..<markerRange.lowerBound]
+        var output = buffer[..<endRange.lowerBound]
+        if let startRange = output.range(of: startMarker) {
+            output = output[startRange.upperBound...]
+            if output.first == UInt8(ascii: "\r") { output = output.dropFirst() }
+            if output.first == UInt8(ascii: "\n") { output = output.dropFirst() }
+        }
         if output.last == UInt8(ascii: "\n") { output = output.dropLast() }   // our echo
+        if output.last == UInt8(ascii: "\r") { output = output.dropLast() }
         buffer = Data(buffer[buffer.index(after: newline)...])
         scanFrom = 0
 
         // stderr is merged into stdout at the fd level, preserving order.
         return ShellResult(
-            stdout: String(data: output, encoding: .utf8) ?? "",
+            stdout: String(decoding: output, as: UTF8.self),
             stderr: "",
             exitCode: code
         )
@@ -110,7 +149,7 @@ actor DeviceShell {
         reset()
         let p = Process()
         p.executableURL = URL(fileURLWithPath: adbPath)
-        p.arguments = ["-s", serial, "shell"]
+        p.arguments = ["-s", serial, "shell", "-T"]
         p.environment = AdbClient.serverEnvironment
 
         let inPipe = Pipe()
@@ -119,8 +158,9 @@ actor DeviceShell {
         p.standardOutput = outPipe
         p.standardError = outPipe   // merge, kernel preserves write order
 
+        let readHandle = outPipe.fileHandleForReading
         let stream = AsyncStream<Data>(bufferingPolicy: .unbounded) { continuation in
-            outPipe.fileHandleForReading.readabilityHandler = { handle in
+            readHandle.readabilityHandler = { handle in
                 let data = handle.availableData
                 if data.isEmpty {
                     handle.readabilityHandler = nil
@@ -132,10 +172,20 @@ actor DeviceShell {
             p.terminationHandler = { _ in continuation.finish() }
         }
 
-        try p.run()
+        do {
+            try p.run()
+        } catch {
+            readHandle.readabilityHandler = nil
+            try? readHandle.close()
+            try? inPipe.fileHandleForWriting.close()
+            throw ShellTransportError(message: "Could not start device shell: \(error.localizedDescription)")
+        }
+
         process = p
         stdin = inPipe.fileHandleForWriting
+        stdoutHandle = readHandle
         buffer = Data()
+        scanFrom = 0
         streamEnded = false
 
         pumpTask = Task { [weak self] in
@@ -146,7 +196,12 @@ actor DeviceShell {
         }
 
         if su {
-            try stdin?.write(contentsOf: Data("exec su\n".utf8))
+            do {
+                try stdin?.write(contentsOf: Data("exec su\n".utf8))
+            } catch {
+                reset()
+                throw ShellTransportError(message: "Could not start root shell")
+            }
         }
     }
 
@@ -162,13 +217,14 @@ actor DeviceShell {
         waiter = nil
     }
 
-    private func waitForData(until deadline: Date) async {
+    private func waitForData() async {
+        // Re-check before suspending in case cancellation or EOF arrived just now.
+        if Task.isCancelled || streamEnded { return }
         await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
-            waiter = c
-            let remaining = deadline.timeIntervalSinceNow
-            Task { [weak self] in
-                try? await Task.sleep(for: .seconds(max(0.05, remaining)))
-                await self?.kickWaiter()
+            if Task.isCancelled || streamEnded {
+                c.resume()
+            } else {
+                waiter = c
             }
         }
     }
@@ -181,6 +237,9 @@ actor DeviceShell {
     private func reset() {
         pumpTask?.cancel()
         pumpTask = nil
+        stdoutHandle?.readabilityHandler = nil
+        try? stdoutHandle?.close()
+        stdoutHandle = nil
         if let p = process, p.isRunning { p.terminate() }
         process = nil
         try? stdin?.close()
@@ -188,6 +247,8 @@ actor DeviceShell {
         buffer = Data()
         scanFrom = 0
         streamEnded = false
+        waiter?.resume()
+        waiter = nil
     }
 }
 
@@ -209,5 +270,23 @@ actor ShellPool {
         let fresh = DeviceShell(adbPath: adbPath, serial: serial, su: su)
         shells[key] = fresh
         return fresh
+    }
+
+    func invalidate(serial: String) async {
+        let prefix = serial + "|"
+        let keys = shells.keys.filter { $0.hasPrefix(prefix) }
+        for key in keys {
+            if let shell = shells.removeValue(forKey: key) {
+                await shell.close()
+            }
+        }
+    }
+
+    func invalidateAll() async {
+        let all = Array(shells.values)
+        shells.removeAll()
+        for shell in all {
+            await shell.close()
+        }
     }
 }

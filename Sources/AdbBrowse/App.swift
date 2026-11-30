@@ -17,6 +17,8 @@ struct AdbBrowseApp: App {
         WindowGroup("ADB Browser") {
             ContentView(model: model)
         }
+        .defaultSize(width: 1140, height: 720)
+        .windowToolbarStyle(.unified(showsTitle: false))
         .commands {
             CommandGroup(after: .newItem) {
                 Button("Command Palette…") {

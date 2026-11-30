@@ -28,6 +28,13 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <key>LSMinimumSystemVersion</key>  <string>14.0</string>
     <key>NSHighResolutionCapable</key> <true/>
     <key>NSPrincipalClass</key>        <string>NSApplication</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>ADB Browser uses the local network to discover and connect to Android devices over Wireless Debugging.</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_adb-tls-connect._tcp</string>
+        <string>_adb-tls-pairing._tcp</string>
+    </array>
 </dict>
 </plist>
 PLIST
