@@ -11,6 +11,10 @@ struct SettingsView: View {
                 HStack {
                     TextField("adb binary", text: $adbPath, prompt: Text("Auto-detect"))
                         .font(.system(.body, design: .monospaced))
+                        .onSubmit {
+                            adbPath = adbPath.trimmingCharacters(in: .whitespacesAndNewlines)
+                            model.start()
+                        }
                     Button("Choose…") { chooseAdb() }
                 }
                 LabeledContent("Detected") {
